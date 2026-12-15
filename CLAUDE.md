@@ -47,8 +47,10 @@ preserve when adding features: engine logic in core, UX/IO in cli.
 - **Workspaces are a separate context**, not just a filter: their own bucket, network
   credentials, and mnemonic. Switching workspace changes where drive calls and
   transfers route. `IXR_WORKSPACE_ID` sets the workspace for one invocation only
-  (mirrors og's docker `INXT_WORKSPACE_ID`, but scoped like `IXR_USER` — never
-  persisted, never touches what `workspaces use` left active).
+  (scoped like `IXR_USER` — never persisted, never touches what `workspaces use`
+  left active). og removed workspaces entirely in 1.6.9 (along with its docker
+  `INXT_WORKSPACE_ID`), so this is now ixr-only, with no og source to mirror;
+  workspace listings still use offset endpoints Internxt has deprecated.
 - **Thumbnails are best-effort**, generated automatically after upload, silenceable via
   an env kill switch, and only visible through the folder-listing endpoint — the
   single-file metadata endpoint doesn't include them.

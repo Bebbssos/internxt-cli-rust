@@ -275,7 +275,9 @@ feature (default, matching the official CLI's SSO-only `login`); otherwise an
 directly to force a specific flow.
 
 Flags: `--host <HOST>`, `--port <PORT>` (SSO callback server address/port,
-default 127.0.0.1 / a random free port); `-e/--email`, `-p/--password`,
+default 127.0.0.1 / a random free port; the callback server only listens on
+loopback unless `--host` names another address, so the login isn't reachable
+from the network by default); `-e/--email`, `-p/--password`,
 `-w/--twofactor`, `-t/--twofactortoken` (legacy flow). The set that applies to
 the active flow is used; the others are accepted but ignored. Plus
 `--add`/`--replace` (see [Multiple accounts](#multiple-accounts)).
@@ -463,11 +465,14 @@ Flags: `-f/--file <PATH>` (omit when using `--stdin`), `-i/--destination
 requires `--name`), `-n/--name <NAME>` (Drive filename; required with
 `--stdin`, otherwise overrides the name/extension from `--file`'s path),
 `-s/--size <BYTES>` (exact stdin length — streams directly if given,
-otherwise stdin is spooled to a temp file to learn its size), plus the
-[upload-limit flags](#upload-size-limit).
+otherwise stdin is spooled to a temp file to learn its size), `-o/--overwrite`
+(if a file with the same name already exists in the destination, replace its
+content in place, keeping its uuid, instead of adding a second file with that
+name), plus the [upload-limit flags](#upload-size-limit).
 
 ```sh
 ixr upload-file -f ./file.bin -i <folder-uuid>
+ixr upload-file -f ./report.pdf --dest-path /Docs --overwrite   # replace /Docs/report.pdf
 ixr upload-file -f ./big.iso --max-upload-size 20GB     # override the per-file cap
 ixr upload-file -f ./big.iso --no-upload-limit          # disable the cap
 tar -c ./dir | ixr upload-file --stdin --name dir.tar --dest-path /Backups
@@ -668,6 +673,11 @@ ixr delete-folder -i <folder-uuid> --permanent     # hard-delete, no undo
 JSON output: trashing → `{ "success": true, "file": { "uuid": "..." } }` /
 `{ "success": true, "folder": { "uuid": "..." } }`; with `--permanent` → the
 `delete-permanently-*` message shape above.
+
+> **Note:** the official CLI removed workspace support in v1.6.9. ixr keeps it
+> as its own feature, but Internxt is deprecating the workspace listing
+> endpoints it relies on (they have no cursor-paginated replacement), so it may
+> stop working without notice.
 
 ### `workspaces list`
 
@@ -981,10 +991,15 @@ ixr serve webdav --read-only -i <folder-uuid>                  # read-only, root
 ixr serve webdav,fuse --fuse-mountpoint ~/all -p '//'           # browse Drive + all backup devices at once
 ```
 
-WebDAV supported methods: `OPTIONS`, `PROPFIND`, `GET`/`HEAD` (with `Range`),
-`PUT`, `MKCOL`, `DELETE`, `MOVE`, `LOCK`/`UNLOCK`. `COPY` and `PROPPATCH`
-return `501 Not Implemented`, matching the official server. `DELETE` trashes
-items by default (`--delete-permanently` for a hard delete).
+WebDAV supported methods: `OPTIONS`, `PROPFIND`, `GET`/`HEAD` (with `Range`,
+answered `206` + `Content-Range`), `PUT`, `MKCOL`, `DELETE`, `MOVE` (honours
+`Overwrite: F` with `412`), `LOCK`/`UNLOCK`, and `PROPPATCH`, which is answered
+`207` refusing each property with `403` (there is no custom property store), as
+the official server does. `COPY` returns `501 Not Implemented`, matching the
+official server. `DELETE` trashes items by default (`--delete-permanently` for
+a hard delete). Upstream failures map to `503` + `Retry-After` when transient
+and `502` when the Drive session itself is rejected, so clients retry instead
+of treating the item as gone.
 
 `serve`/`mount` run until interrupted — there's no terminal JSON result
 object to speak of; `--json` mainly suppresses the startup/progress banner.

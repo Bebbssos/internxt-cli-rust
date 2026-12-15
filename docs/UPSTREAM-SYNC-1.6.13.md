@@ -1,8 +1,34 @@
 # Upstream sync plan: cli v1.6.7 → v1.6.13
 
-> **Status (2026-12-15):** items 1 and 2, the core half of 3, and 7 shipped in
-> internxt-core 0.2.0 (Bebbssos/internxt-core-rust#23), and ixr uses them.
-> Everything else below is still open.
+> **Status (2026-12-15): done, except the leftovers listed below.**
+>
+> - **Core, in internxt-core 0.2.0** (Bebbssos/internxt-core-rust#23): items 1, 2 and 7,
+>   plus the core half of 3.
+> - **ixr:**
+>   - item 3, CLI side: version-refusal message, JSON `code`, `upload-folder` stops early
+>   - item 5: `upload-file --overwrite`
+>   - item 9: SSO callback bound to loopback by default
+>   - the WebDAV table: PROPPATCH 207, OPTIONS, MOVE `Overwrite`, LOCK 201/200,
+>     206 + `Content-Range`, stable ETags, 503/502 error mapping
+>   - housekeeping: new pins, workspaces notes
+> - **Already true, no change needed:**
+>   - item 6: downloads already use the file's own bucket
+>   - item 8: ixr never had a v4-only UUID check; the API now issues UUIDv7
+>   - from the WebDAV table:
+>     - MKCOL on an existing folder already returns 405
+>     - folder create already adopts a folder made by a racing request
+>     - PUT already replaces the file in place
+>     - an unread request body already closes the connection (hyper)
+> - **Decided:** item 4, keep workspaces as an ixr-only feature; the README and
+>   CLAUDE.md say so.
+> - **Not done:**
+>   - **Prerun compatibility check:** `GET /clients/compatibility` answers 400
+>     "Unknown client" for ixr's own identity, so there is nothing to check.
+>   - **SSO `auth-link-error?reason=` redirect:** ixr redirects before the token
+>     refresh that could fail.
+>   - **Core `create_folder_with_retry`:** it still retries a version refusal a
+>     few times before returning it.
+>   - **The P2 list.**
 
 Baseline (TODO.md): cli `d977ab5` v1.6.7, sdk v1.17.17, inxt-js v3.3.5, lib v1.5.1.
 Upstream now (2026-12-15): cli `a1d4892` v1.6.13 (runs **sdk 1.29.4**), sdk HEAD 1.30.0,
