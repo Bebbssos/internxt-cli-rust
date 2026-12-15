@@ -43,6 +43,16 @@ fn random_uuid() -> String {
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
+/// A stable entity tag for a Drive item: the same item in the same state
+/// always gets the same tag, and any content or metadata change (size,
+/// timestamps) gives a new one (og `WebDavUtils.getItemETag`, a sha256 over the
+/// identifying fields). Returned unquoted; callers add the quotes.
+fn item_etag(uuid: &str, size: Option<u64>, updated_at: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let size = size.map(|s| s.to_string()).unwrap_or_else(|| "-".to_string());
+    hex::encode(Sha256::digest(format!("{uuid}|{size}|{updated_at}")))
+}
+
 fn content_type_for(name: &str) -> String {
     mime_guess::from_path(name)
         .first_raw()
@@ -55,11 +65,11 @@ fn content_type_for(name: &str) -> String {
 pub fn options(req: Request) -> Result<Response, AppError> {
     let resource = Resource::parse(req.uri().path());
     let allow = if resource.url == "/" {
-        "DELETE, GET, HEAD, LOCK, MKCOL, MOVE, OPTIONS, PROPFIND, PUT, UNLOCK"
+        "DELETE, GET, HEAD, LOCK, MKCOL, MOVE, OPTIONS, PROPFIND, PROPPATCH, PUT, UNLOCK"
     } else if resource.is_dir_hint {
-        "DELETE, HEAD, LOCK, MKCOL, MOVE, OPTIONS, PROPFIND, UNLOCK"
+        "DELETE, HEAD, LOCK, MKCOL, MOVE, OPTIONS, PROPFIND, PROPPATCH, UNLOCK"
     } else {
-        "DELETE, GET, HEAD, LOCK, MOVE, OPTIONS, PROPFIND, PUT, UNLOCK"
+        "DELETE, GET, HEAD, LOCK, MOVE, OPTIONS, PROPFIND, PROPPATCH, PUT, UNLOCK"
     };
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -128,7 +138,7 @@ pub async fn propfind(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
             &content_type_for(&f.display_name()),
             &f.updated_at,
             f.size,
-            &random_uuid(),
+            &item_etag(&f.uuid, Some(f.size), &f.updated_at),
         ),
         DriveItem::Folder(folder) => {
             let mut out = xml::folder_response(&resource.url, &folder.plain_name, &folder.updated_at);
@@ -178,7 +188,7 @@ async fn folder_children(
             &content_type_for(&name),
             &f.updated_at,
             f.size,
-            &random_uuid(),
+            &item_etag(&f.uuid, Some(f.size), &f.updated_at),
         ));
     }
     Ok(out)
@@ -210,7 +220,13 @@ pub async fn get(ctx: &Ctx, req: Request, head_only: bool) -> Result<Response, A
     let file = match item {
         Some(DriveItem::File(f)) => f,
         // HEAD on a collection is allowed (200, no body); GET is not.
-        Some(DriveItem::Folder(_)) if head_only => return Ok(status_response(StatusCode::OK)),
+        Some(DriveItem::Folder(f)) if head_only => {
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("ETag", format!("\"{}\"", item_etag(&f.uuid, None, &f.updated_at)))
+                .body(Body::empty())
+                .unwrap());
+        }
         Some(DriveItem::Folder(_)) => {
             return Err(AppError::not_found(format!(
                 "{} is a collection, use PROPFIND instead.",
@@ -235,11 +251,18 @@ pub async fn get(ctx: &Ctx, req: Request, head_only: bool) -> Result<Response, A
     };
     let content_length = range.map(|(_, len)| len).unwrap_or(size);
 
-    let builder = Response::builder()
-        .status(StatusCode::OK)
+    // A honoured range is a 206 Partial Content naming the slice sent (og
+    // GET/HEAD handlers, cli 1.6.9); a 200 with a partial body corrupts clients
+    // that resume or seek.
+    let mut builder = Response::builder()
+        .status(if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
         .header("Content-Type", "application/octet-stream")
         .header("Content-Length", content_length.to_string())
-        .header("Accept-Ranges", "bytes");
+        .header("Accept-Ranges", "bytes")
+        .header("ETag", format!("\"{}\"", item_etag(&file.uuid, Some(size), &file.updated_at)));
+    if let Some((start, len)) = range {
+        builder = builder.header("Content-Range", format!("bytes {start}-{}/{size}", start + len - 1));
+    }
 
     if head_only || size == 0 {
         return Ok(builder.body(Body::empty()).unwrap());
@@ -292,7 +315,8 @@ impl RangeError {
             RangeError::Unsatisfiable => AppError::new(
                 StatusCode::RANGE_NOT_SATISFIABLE,
                 format!("Unsatisfiable Range-Request. {detail}"),
-            ),
+            )
+            .with_header("Content-Range", format!("bytes */{total}")),
         }
     }
 }
@@ -685,6 +709,38 @@ pub async fn mv(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
         return Err(AppError::forbidden("Cannot move/rename a virtual (`//`/`//backups`) folder"));
     }
 
+    // RFC 4918 §10.6: `Overwrite` defaults to T. With F, a destination already
+    // mapped to another resource fails with 412; otherwise that resource is
+    // replaced and the answer is 204 instead of 201 (og MOVE handler, cli 1.6.9).
+    let overwrite = req
+        .headers()
+        .get("overwrite")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| !v.trim().eq_ignore_ascii_case("F"))
+        .unwrap_or(true);
+    let existing_dest = resource::resolve_item(
+        &api,
+        token,
+        &ctx.root_folder,
+        &ctx.root_updated_at,
+        &dest,
+        &ctx.cache,
+    )
+    .await?
+    .filter(|d| d.uuid() != item.uuid());
+    let replaced = existing_dest.is_some();
+    if let Some(d) = existing_dest {
+        if !overwrite {
+            return Err(AppError::new(
+                StatusCode::PRECONDITION_FAILED,
+                format!("Destination '{}' already exists", dest.url),
+            ));
+        }
+        log(&format!("[MOVE] Destination '{}' already exists, overwriting it", dest.url));
+        delete_or_trash(ctx, &api, token, &d).await?;
+        ctx.cache.clear();
+    }
+
     let same_dir = resource.parent_path == dest.parent_path;
 
     if same_dir {
@@ -731,7 +787,7 @@ pub async fn mv(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     // (folder or file); the affected parent uuids aren't all known here, so
     // clear the whole cache.
     ctx.cache.clear();
-    Ok(status_response(StatusCode::NO_CONTENT))
+    Ok(status_response(if replaced { StatusCode::NO_CONTENT } else { StatusCode::CREATED }))
 }
 
 /// Rename a Drive item to `new_name` (file names split into plainName + type).
@@ -766,9 +822,40 @@ fn strip_destination_host(dest: &str) -> String {
     dest.to_string()
 }
 
+// ---- PROPPATCH ----
+
+/// Refuse every property change with a 207 Multi-Status (see `proppatch`).
+/// 404 when the resource doesn't exist, as og.
+pub async fn proppatch(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
+    let resource = Resource::parse(req.uri().path());
+    // Bodies are tiny XML documents; cap what we buffer anyway.
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .map_err(|e| AppError::bad_request(format!("Unreadable PROPPATCH body: {e}")))?;
+    let creds = ctx.creds();
+    let api = DriveApi::for_credentials(&creds);
+    let item = resource::resolve_item(
+        &api,
+        &creds.token,
+        &ctx.root_folder,
+        &ctx.root_updated_at,
+        &resource,
+        &ctx.cache,
+    )
+    .await?;
+    if item.is_none() {
+        return Err(AppError::not_found(format!(
+            "Resource not found on Internxt Drive at {}",
+            resource.url
+        )));
+    }
+    let props = super::proppatch::requested_properties(&String::from_utf8_lossy(&bytes));
+    Ok(multistatus_response(&super::proppatch::forbidden_multistatus(&resource.url, &props)))
+}
+
 // ---- LOCK / UNLOCK ----
 
-pub async fn lock(req: Request) -> Result<Response, AppError> {
+pub async fn lock(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     let token = format!("opaquelocktoken:{}", random_uuid());
     let (parts, body) = req.into_parts();
     let depth = parts
@@ -788,10 +875,26 @@ pub async fn lock(req: Request) -> Result<Response, AppError> {
     // the connection alive for the client's next (pipelined) request.
     drain_body(body).await;
 
+    // RFC 4918 §9.10.1: locking an unmapped URL creates a lock-null resource and
+    // is answered 201 Created; locking an existing resource is 200 (og, cli 1.6.9).
+    let resource = Resource::parse(&path);
+    let creds = ctx.creds();
+    let api = DriveApi::for_credentials(&creds);
+    let exists = resource::resolve_item(
+        &api,
+        &creds.token,
+        &ctx.root_folder,
+        &ctx.root_updated_at,
+        &resource,
+        &ctx.cache,
+    )
+    .await?
+    .is_some();
+
     log(&format!("[LOCK] Granted lock token {token} for {path}"));
     let body = xml::lock_discovery(&token, &path, &depth, &timeout);
     Ok(Response::builder()
-        .status(StatusCode::OK)
+        .status(if exists { StatusCode::OK } else { StatusCode::CREATED })
         .header("Lock-Token", format!("<{token}>"))
         .header("Content-Type", "application/xml; charset=\"utf-8\"")
         .body(Body::from(body))
@@ -887,4 +990,36 @@ fn multistatus_response(body: &str) -> Response {
         .header("Content-Type", "application/xml; charset=\"utf-8\"")
         .body(Body::from(body.to_string()))
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn etag_is_stable_and_tracks_changes() {
+        let a = item_etag("u", Some(10), "2026-12-15T20:00:00Z");
+        assert_eq!(a, item_etag("u", Some(10), "2026-12-15T20:00:00Z"));
+        assert_ne!(a, item_etag("u", Some(11), "2026-12-15T20:00:00Z"));
+        assert_ne!(a, item_etag("u", Some(10), "2026-12-15T20:00:01Z"));
+        assert_ne!(a, item_etag("v", Some(10), "2026-12-15T20:00:00Z"));
+        assert_eq!(a.len(), 64);
+    }
+
+    #[test]
+    fn range_parsing() {
+        assert!(matches!(parse_range("bytes=0-9", 100), Ok((0, 10))));
+        assert!(matches!(parse_range("bytes=-10", 100), Ok((90, 10))));
+        assert!(matches!(parse_range("bytes=95-", 100), Ok((95, 5))));
+        assert!(matches!(parse_range("bytes=200-", 100), Err(RangeError::Unsatisfiable)));
+        assert!(matches!(parse_range("items=0-1", 100), Err(RangeError::Malformed)));
+        assert!(matches!(parse_range("bytes=0-1,4-5", 100), Err(RangeError::Malformed)));
+    }
+
+    #[test]
+    fn unsatisfiable_range_names_the_size() {
+        let e = RangeError::Unsatisfiable.into_app_error("bytes=200-", 100);
+        assert_eq!(e.status.as_u16(), 416);
+        assert!(e.headers.iter().any(|(n, v)| *n == "Content-Range" && v == "bytes */100"));
+    }
 }

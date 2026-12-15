@@ -81,6 +81,8 @@ enum Commands {
     /// Use `login-sso` or `login-legacy` directly to force a specific flow.
     Login {
         /// SSO: address the browser uses to reach this machine (default 127.0.0.1).
+        /// The callback server only listens on loopback unless this names another
+        /// address (for a browser on another device); then it listens on all interfaces.
         #[arg(long, env = "IXR_LOGIN_SERVER_HOST")]
         host: Option<String>,
         /// SSO: port for the local callback server (default: a random free port).
@@ -129,6 +131,8 @@ enum Commands {
     /// Log in via the web-based SSO flow (requires the `sso` feature).
     LoginSso {
         /// Address the browser uses to reach this machine (default 127.0.0.1).
+        /// The callback server only listens on loopback unless this names another
+        /// address (for a browser on another device); then it listens on all interfaces.
         #[arg(long, env = "IXR_LOGIN_SERVER_HOST")]
         host: Option<String>,
         /// Port for the local callback server (default: a random free port).
@@ -664,6 +668,11 @@ struct UploadFileArgs {
     /// spooled to a temp file to learn its size.
     #[arg(short = 's', long)]
     size: Option<u64>,
+    /// Overwrite the file if a file with the same name already exists in the
+    /// destination folder (it keeps its uuid, sharing and history), instead of
+    /// adding a second file with the same name.
+    #[arg(short = 'o', long, default_value_t = false)]
+    overwrite: bool,
     #[command(flatten)]
     limit: upload_limit::UploadLimitArgs,
 }
@@ -1448,6 +1457,7 @@ async fn do_upload_file(args: UploadFileArgs) -> Result<()> {
         args.stdin,
         args.name.as_deref(),
         args.size,
+        args.overwrite,
         &args.limit,
     )
     .await
@@ -1672,10 +1682,11 @@ async fn main() {
     output::set_non_interactive(cli.non_interactive);
     output::set_no_timeout(cli.no_timeout);
     if let Err(e) = run(cli).await {
+        let (message, code) = output::describe_fatal(&e);
         if output::is_json() {
-            output::emit_error(&format!("{e:#}"));
+            output::emit_error_with_code(&message, code);
         } else {
-            eprintln!("✕ Error: {e:#}");
+            eprintln!("✕ Error: {message}");
         }
         std::process::exit(1);
     }
