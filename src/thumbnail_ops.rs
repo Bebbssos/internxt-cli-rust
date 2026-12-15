@@ -8,7 +8,7 @@ use anyhow::{anyhow, Result};
 use serde_json::json;
 use std::path::Path;
 
-use internxt_core::api::DriveApi;
+use internxt_core::api::{DriveApi, PageCursor, PageGuard};
 use internxt_core::models::{Credentials, ThumbnailMeta};
 
 use crate::auth;
@@ -40,15 +40,11 @@ async fn fetch_thumbnails(
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("file meta missing folderUuid"))?;
 
-    let mut offset = 0u32;
+    let mut from: Option<PageCursor> = None;
+    let mut guard = PageGuard::default();
     loop {
-        let listing = api.get_folder_subfiles(token, folder_uuid, offset).await?;
-        let files = match listing.get("files").and_then(|f| f.as_array()) {
-            Some(f) if !f.is_empty() => f,
-            _ => break,
-        };
-        let page = files.len();
-        for f in files {
+        let page = api.folder_subfiles_page(token, folder_uuid, from.as_ref()).await?;
+        for f in &page.items {
             if f.get("uuid").and_then(|u| u.as_str()) == Some(file_uuid) {
                 let thumbs = f
                     .get("thumbnails")
@@ -59,10 +55,13 @@ async fn fetch_thumbnails(
                 return Ok((name, ftype, thumbs));
             }
         }
-        if page < 50 {
-            break;
+        match page.next {
+            Some(next) => {
+                guard.advance("file listing", &next)?;
+                from = Some(next);
+            }
+            None => break,
         }
-        offset += 50;
     }
     Ok((name, ftype, Vec::new()))
 }

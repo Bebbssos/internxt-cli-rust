@@ -100,22 +100,6 @@ pub(crate) fn parse_file(v: &Value) -> FileItem {
     }
 }
 
-/// Pull the item array from a listing page (personal `.folders`/`.files`,
-/// workspace `.result`), keeping only EXISTS entries.
-fn page_items(page: &Value, key: &str) -> Vec<Value> {
-    page.get(key)
-        .or_else(|| page.get("result"))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|item| {
-            let status = str_field(item, "status");
-            status.is_empty() || status == "EXISTS"
-        })
-        .collect()
-}
-
 /// `true` for a `//`/`//backups` sentinel uuid (see `paths`) — a virtual
 /// grouping has no files, and its subfolders come from
 /// `virtual_folder_children`, not a real API call. Also used by every serve
@@ -156,19 +140,8 @@ async fn virtual_folder_children(api: &DriveApi, token: &str, folder_uuid: &str)
 /// All EXISTS subfolders of a folder, following pagination, live (no cache
 /// read or write).
 async fn fetch_folders(api: &DriveApi, token: &str, folder_uuid: &str) -> Result<Vec<FolderItem>> {
-    let mut out = Vec::new();
-    let mut offset: u32 = 0;
-    loop {
-        let page = api.get_folder_subfolders(token, folder_uuid, offset).await?;
-        let items = page_items(&page, "folders");
-        let got = items.len() as u32;
-        out.extend(items.iter().map(parse_folder));
-        if got < 50 {
-            break;
-        }
-        offset += got;
-    }
-    Ok(out)
+    let items = api.list_folder_subfolders(token, folder_uuid).await?;
+    Ok(items.iter().map(parse_folder).collect())
 }
 
 /// All EXISTS subfolders of a folder, following pagination. Served from `cache`
@@ -261,19 +234,8 @@ pub async fn list_files(api: &DriveApi, token: &str, folder_uuid: &str) -> Resul
     if is_virtual(folder_uuid) {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
-    let mut offset: u32 = 0;
-    loop {
-        let page = api.get_folder_subfiles(token, folder_uuid, offset).await?;
-        let items = page_items(&page, "files");
-        let got = items.len() as u32;
-        out.extend(items.iter().map(parse_file));
-        if got < 50 {
-            break;
-        }
-        offset += got;
-    }
-    Ok(out)
+    let items = api.list_folder_subfiles(token, folder_uuid).await?;
+    Ok(items.iter().map(parse_file).collect())
 }
 
 /// All EXISTS subfiles of a folder, following pagination. Served from `cache`
