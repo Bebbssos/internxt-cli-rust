@@ -9,11 +9,18 @@
 //! XML parser: it only needs the names of the elements directly inside
 //! `DAV:set/DAV:prop` and `DAV:remove/DAV:prop`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::xml;
 
 const DAV: &str = "DAV:";
+
+/// Deepest element nesting followed; anything deeper is ignored. A real
+/// propertyupdate is 4 levels deep plus the property values.
+const MAX_DEPTH: usize = 64;
+
+/// Most properties echoed back. Real clients send a handful.
+const MAX_PROPS: usize = 1000;
 
 /// A property named in a PROPPATCH body: its namespace URI and local name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +34,7 @@ pub struct PropName {
 /// (og logs and answers with an empty propstat).
 pub fn requested_properties(body: &str) -> Vec<PropName> {
     let mut out: Vec<PropName> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
     // One frame per open element: its resolved (ns, local) and the namespace
     // bindings it declared (prefix -> uri; "" = default namespace).
     let mut stack: Vec<(PropName, HashMap<String, String>)> = Vec::new();
@@ -63,6 +71,9 @@ pub fn requested_properties(body: &str) -> Vec<PropName> {
             stack.pop();
             continue;
         }
+        if stack.len() >= MAX_DEPTH || out.len() >= MAX_PROPS {
+            break;
+        }
 
         let self_closing = tag.trim_end().ends_with('/');
         let tag = tag.trim_end().trim_end_matches('/');
@@ -95,7 +106,8 @@ pub fn requested_properties(body: &str) -> Vec<PropName> {
                 && parent.local == "prop"
                 && grand.ns == DAV
                 && (grand.local == "set" || grand.local == "remove")
-                && !out.contains(&name)
+                && is_ncname(&name.local)
+                && seen.insert((name.ns.clone(), name.local.clone()))
             {
                 out.push(name.clone());
             }
@@ -105,6 +117,17 @@ pub fn requested_properties(body: &str) -> Vec<PropName> {
         }
     }
     out
+}
+
+/// Whether `s` can be echoed back as an element's local name (an XML NCName,
+/// loosely: no markup characters, no colon, not starting with a digit or
+/// punctuation). Anything else is skipped rather than written into the
+/// response unescaped.
+fn is_ncname(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else { return false };
+    (first.is_alphabetic() || first == '_')
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// Index of the `>` closing the tag that starts `s` (at `<`), skipping `>`
@@ -208,6 +231,26 @@ mod tests {
                 ("urn:x", "x"),
             ]
         );
+    }
+
+    #[test]
+    fn invalid_names_are_skipped_not_echoed() {
+        let body = r#"<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><a<b/><q&r/><x:y:z xmlns:x="u"/><ok/></D:prop></D:set></D:propertyupdate>"#;
+        assert_eq!(names(&requested_properties(body)), vec![("", "ok")]);
+    }
+
+    #[test]
+    fn large_bodies_stay_linear_and_capped() {
+        let mut body = String::from(r#"<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop>"#);
+        for i in 0..50_000 {
+            body.push_str(&format!("<p{i}/>"));
+        }
+        body.push_str("</D:prop></D:set></D:propertyupdate>");
+        let start = std::time::Instant::now();
+        assert_eq!(requested_properties(&body).len(), MAX_PROPS);
+        let deep = format!("{}{}", "<a>".repeat(100_000), "</a>".repeat(100_000));
+        assert!(requested_properties(&deep).is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
     }
 
     #[test]

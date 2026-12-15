@@ -137,6 +137,7 @@ pub async fn upload_file(
         &creation,
         &modification,
         existing.as_ref(),
+        overwrite,
     )
     .await?;
 
@@ -284,6 +285,7 @@ async fn upload_from_stdin(
         &now,
         &now,
         existing.as_ref(),
+        overwrite,
     )
     .await?;
     emit_upload_success(creds, &drive_file, existing.is_some());
@@ -306,6 +308,7 @@ async fn finish_file_entry(
     creation: &str,
     modification: &str,
     replace: Option<&DriveFileData>,
+    overwrite_requested: bool,
 ) -> Result<internxt_core::models::DriveFileData> {
     let api = DriveApi::for_credentials(creds);
     if let Some(old) = replace {
@@ -342,10 +345,21 @@ async fn finish_file_entry(
                 .chain()
                 .filter_map(|c| c.downcast_ref::<internxt_core::ApiError>())
                 .any(|a| a.status_code() == 409);
-            if exists {
+            let name = if file_type.is_empty() {
+                stem.to_string()
+            } else {
+                format!("{stem}.{file_type}")
+            };
+            if exists && !overwrite_requested {
                 e.context(format!(
-                    "a file named {} already exists there; pass --overwrite to replace it",
-                    if file_type.is_empty() { stem.to_string() } else { format!("{stem}.{file_type}") }
+                    "a file named {name} already exists there; pass --overwrite to replace it"
+                ))
+            } else if exists {
+                // --overwrite found no live exact-name match (e.g. a name that
+                // differs only in case), yet the API still reports a clash.
+                e.context(format!(
+                    "a file named like {name} already exists there but could not be matched \
+                     for --overwrite (names must match exactly)"
                 ))
             } else {
                 e
@@ -861,6 +875,11 @@ pub async fn upload_folder(
     // First version refusal from any file upload: stops scheduling more and is
     // returned instead of the per-file summary (og aborts the batch too).
     let refused: Arc<std::sync::Mutex<Option<anyhow::Error>>> = Arc::new(std::sync::Mutex::new(None));
+    // Every spawned upload, so the first refusal can cancel the ones in flight
+    // instead of letting each finish a network upload whose Drive entry would
+    // be refused too.
+    let in_flight: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
 
     for file in files {
         if refused.lock().unwrap().is_some() {
@@ -879,6 +898,10 @@ pub async fn upload_folder(
             },
         };
         let permit = sem.clone().acquire_owned().await.unwrap();
+        // A refusal may have landed while waiting for the permit.
+        if refused.lock().unwrap().is_some() {
+            break;
+        }
         let net = net.clone();
         let api = DriveApi::for_credentials(&creds);
         let token = creds.token.clone();
@@ -887,8 +910,9 @@ pub async fn upload_folder(
         let uploaded = uploaded.clone();
         let pb = pb.clone();
         let failed = failed.clone();
-        let refused = refused.clone();
-        handles.push(tokio::spawn(async move {
+        let refused_task = refused.clone();
+        let in_flight_task = in_flight.clone();
+        let handle = tokio::spawn(async move {
             let _permit = permit;
             match upload_one_file(
                 &net, &api, &token, &bucket, &mnemonic, &file, &parent_uuid, &pb, limit,
@@ -900,16 +924,26 @@ pub async fn upload_folder(
                     pb.println(format!("Uploaded {}", file.name));
                 }
                 Err(e) if crate::output::is_version_unsupported(&e) => {
-                    refused.lock().unwrap().get_or_insert(e);
+                    refused_task.lock().unwrap().get_or_insert(e);
+                    for h in in_flight_task.lock().unwrap().iter() {
+                        h.abort();
+                    }
                 }
                 Err(e) => {
                     pb.println(format!("Failed to upload {}: {e}", file.name));
                     failed.lock().unwrap().push((file.rel.display().to_string(), format!("{e:#}")));
                 }
             }
-        }));
+        });
+        in_flight.lock().unwrap().push(handle.abort_handle());
+        // Close the window between the check above and this push.
+        if refused.lock().unwrap().is_some() {
+            handle.abort();
+        }
+        handles.push(handle);
     }
     for h in handles {
+        // An aborted upload (cancelled by a refusal) just ends here.
         let _ = h.await;
     }
     pb.finish_and_clear();

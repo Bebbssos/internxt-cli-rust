@@ -166,8 +166,13 @@ impl From<anyhow::Error> for AppError {
             return AppError::internal(message);
         };
         let code = api.status_code();
-        let transient =
-            matches!(code, 408 | 425 | 429) || code >= 500 || api.body().trim().is_empty();
+        // A body that isn't the API's JSON (empty, or a proxy/CDN HTML page)
+        // didn't come from the Drive API, so its status says nothing about the
+        // item: treat it as transient rather than pass a 404 through.
+        let api_body = serde_json::from_str::<serde_json::Value>(api.body())
+            .map(|v| v.is_object())
+            .unwrap_or(false);
+        let transient = matches!(code, 408 | 425 | 429) || code >= 500 || !api_body;
         if transient {
             return AppError::new(StatusCode::SERVICE_UNAVAILABLE, message)
                 .with_header("Retry-After", RETRY_AFTER_SECONDS.to_string());
@@ -501,6 +506,7 @@ mod tests {
         assert_eq!(mapped(api_err(500, r#"{"message":"boom"}"#)), (503, Some("5".into())));
         assert_eq!(mapped(api_err(429, r#"{"message":"slow down"}"#)), (503, Some("5".into())));
         assert_eq!(mapped(api_err(404, "")), (503, Some("5".into())));
+        assert_eq!(mapped(api_err(404, "<html>Not Found</html>")), (503, Some("5".into())));
         assert_eq!(mapped(api_err(401, r#"{"message":"jwt"}"#)), (502, None));
         assert_eq!(mapped(api_err(403, r#"{"message":"no"}"#)), (502, None));
         assert_eq!(mapped(api_err(409, r#"{"message":"exists"}"#)), (409, None));

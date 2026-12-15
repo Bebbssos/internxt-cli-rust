@@ -81,8 +81,6 @@ enum Commands {
     /// Use `login-sso` or `login-legacy` directly to force a specific flow.
     Login {
         /// SSO: address the browser uses to reach this machine (default 127.0.0.1).
-        /// The callback server only listens on loopback unless this names another
-        /// address (for a browser on another device); then it listens on all interfaces.
         #[arg(long, env = "IXR_LOGIN_SERVER_HOST")]
         host: Option<String>,
         /// SSO: port for the local callback server (default: a random free port).
@@ -131,8 +129,6 @@ enum Commands {
     /// Log in via the web-based SSO flow (requires the `sso` feature).
     LoginSso {
         /// Address the browser uses to reach this machine (default 127.0.0.1).
-        /// The callback server only listens on loopback unless this names another
-        /// address (for a browser on another device); then it listens on all interfaces.
         #[arg(long, env = "IXR_LOGIN_SERVER_HOST")]
         host: Option<String>,
         /// Port for the local callback server (default: a random free port).
@@ -669,8 +665,9 @@ struct UploadFileArgs {
     #[arg(short = 's', long)]
     size: Option<u64>,
     /// Overwrite the file if a file with the same name already exists in the
-    /// destination folder (it keeps its uuid, sharing and history), instead of
-    /// adding a second file with the same name.
+    /// destination folder, instead of adding a second file with the same name.
+    /// The existing entry keeps its uuid, except when the new content is empty
+    /// (an empty file can't replace content in place, so it is recreated).
     #[arg(short = 'o', long, default_value_t = false)]
     overwrite: bool,
     #[command(flatten)]

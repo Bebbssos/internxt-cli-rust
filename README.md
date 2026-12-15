@@ -275,9 +275,7 @@ feature (default, matching the official CLI's SSO-only `login`); otherwise an
 directly to force a specific flow.
 
 Flags: `--host <HOST>`, `--port <PORT>` (SSO callback server address/port,
-default 127.0.0.1 / a random free port; the callback server only listens on
-loopback unless `--host` names another address, so the login isn't reachable
-from the network by default); `-e/--email`, `-p/--password`,
+default 127.0.0.1 / a random free port); `-e/--email`, `-p/--password`,
 `-w/--twofactor`, `-t/--twofactortoken` (legacy flow). The set that applies to
 the active flow is used; the others are accepted but ignored. Plus
 `--add`/`--replace` (see [Multiple accounts](#multiple-accounts)).
@@ -468,7 +466,7 @@ requires `--name`), `-n/--name <NAME>` (Drive filename; required with
 otherwise stdin is spooled to a temp file to learn its size), `-o/--overwrite`
 (if a file with the same name already exists in the destination, replace its
 content in place, keeping its uuid, instead of adding a second file with that
-name), plus the [upload-limit flags](#upload-size-limit).
+name; an empty replacement is recreated under a new uuid), plus the [upload-limit flags](#upload-size-limit).
 
 ```sh
 ixr upload-file -f ./file.bin -i <folder-uuid>

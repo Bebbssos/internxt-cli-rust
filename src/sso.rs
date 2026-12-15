@@ -40,27 +40,13 @@ struct NativeCallbackServer {
     server_handle: tokio::task::JoinHandle<()>,
 }
 
-/// Address the callback server listens on for a given `--host`: loopback for a
-/// loopback host (the default), all interfaces for any other.
-fn bind_ip(host: &str) -> [u8; 4] {
-    if matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
-        [127, 0, 0, 1]
-    } else {
-        [0, 0, 0, 0]
-    }
-}
-
 impl NativeCallbackServer {
     /// Binds the callback server. `host` is the address the browser uses to reach
-    /// this machine (it goes into the redirect URI). With no `host` the socket
-    /// binds loopback only and the redirect is `127.0.0.1`, as og does since it
-    /// dropped `--host` (cli 1.6.9): the callback carries the login, so it must
-    /// not be reachable from the network by default. A non-loopback `host`
-    /// (a browser on another device) binds all interfaces so that device can reach
-    /// it. `port` fixes the callback port; a random free port is used when omitted.
-    async fn bind(host: Option<&str>, port: Option<u16>) -> Result<Self> {
-        let host = host.unwrap_or("127.0.0.1");
-        let bind: SocketAddr = SocketAddr::from((bind_ip(host), port.unwrap_or(0)));
+    /// this machine (only used to build the redirect URI); the socket binds on all
+    /// interfaces so a browser on another device can reach it. `port` fixes the
+    /// callback port; a random free port is used when omitted.
+    async fn bind(host: &str, port: Option<u16>) -> Result<Self> {
+        let bind: SocketAddr = SocketAddr::from(([0, 0, 0, 0], port.unwrap_or(0)));
         let listener = tokio::net::TcpListener::bind(bind)
             .await
             .map_err(|e| anyhow!("failed to start local login server on {bind}: {e}"))?;
@@ -137,6 +123,7 @@ async fn callback(
 /// Runs the web-based SSO login and returns credentials. Opens the browser at the
 /// URL core hands back (and prints it as a fallback / for `--json`).
 pub async fn login(host: Option<&str>, port: Option<u16>) -> Result<Credentials> {
+    let host = host.unwrap_or("127.0.0.1");
     let server = NativeCallbackServer::bind(host, port).await?;
     sso::login(server, |url| {
         crate::output::status("Opening browser for login...");
@@ -148,17 +135,4 @@ pub async fn login(host: Option<&str>, port: Option<u16>) -> Result<Credentials>
         crate::output::status("Waiting for authentication...");
     })
     .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::bind_ip;
-
-    #[test]
-    fn callback_listens_on_loopback_unless_host_is_remote() {
-        assert_eq!(bind_ip("127.0.0.1"), [127, 0, 0, 1]);
-        assert_eq!(bind_ip("localhost"), [127, 0, 0, 1]);
-        assert_eq!(bind_ip("192.168.1.20"), [0, 0, 0, 0]);
-        assert_eq!(bind_ip("0.0.0.0"), [0, 0, 0, 0]);
-    }
 }

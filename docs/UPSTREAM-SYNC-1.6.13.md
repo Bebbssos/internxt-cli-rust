@@ -7,9 +7,13 @@
 > - **ixr:**
 >   - item 3, CLI side: version-refusal message, JSON `code`, `upload-folder` stops early
 >   - item 5: `upload-file --overwrite`
->   - item 9: SSO callback bound to loopback by default
 >   - the WebDAV table: PROPPATCH 207, OPTIONS, MOVE `Overwrite`, LOCK 201/200,
 >     206 + `Content-Range`, stable ETags, 503/502 error mapping
+>   - beyond og, from review:
+>     - MOVE rejects the root, the source's own subtree and its ancestors
+>       before replacing anything, and restores the replaced item if the move
+>       fails
+>     - `If-Range` is honoured
 >   - housekeeping: new pins, workspaces notes
 > - **Already true, no change needed:**
 >   - item 6: downloads already use the file's own bucket
@@ -22,6 +26,10 @@
 > - **Decided:** item 4, keep workspaces as an ixr-only feature; the README and
 >   CLAUDE.md say so.
 > - **Not done:**
+>   - **Item 9, SSO bind:** dropped. og still listens on all interfaces; only its
+>     redirect is fixed to `127.0.0.1`. Binding loopback by default would break
+>     `login-sso` behind a port forward (e.g. Docker). Hardening needs a separate
+>     bind option, which is a decision of its own.
 >   - **Prerun compatibility check:** `GET /clients/compatibility` answers 400
 >     "Unknown client" for ixr's own identity, so there is nothing to check.
 >   - **SSO `auth-link-error?reason=` redirect:** ixr redirects before the token
