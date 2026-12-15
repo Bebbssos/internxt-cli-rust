@@ -14,15 +14,15 @@ diff upstream against them to find changes worth pulling in.
 
 | Package | Repo | Pinned commit | Tag / version | Commit date |
 |---|---|---|---|---|
-| cli | github.com/internxt/cli | `d977ab5e8ad176f572bd821e0c759219eae9522d` | v1.6.7 | 2026-07-13 |
-| inxt-js | github.com/internxt/inxt-js | `855ed28c492ada9048d730d3de727f0d1732f5c2` | v3.3.5 | 2026-07-13 |
-| lib | github.com/internxt/lib | `accd5890b22b0ab4719ef5f333545eb3eee4b5d2` | (master) v1.5.1 | 2026-07-09 |
-| sdk | github.com/internxt/sdk | `efc30f28b09bf491dc6afdcba10998190ca8afae` | v1.17.17 | 2026-07-16 |
+| cli | github.com/internxt/cli | `a1d48924a3908ea6f775ad09b6da2c99265e8107` | v1.6.13 | 2026-12-14 |
+| inxt-js | github.com/internxt/inxt-js | `d5e81255725f8f6a241279da86fd05aa54b59724` | v3.3.6 | 2026-11-13 |
+| lib | github.com/internxt/lib | `3b185c8788e204b2ddaa75a96aedf8be6d1700b7` | (master) v1.5.2 | 2026-12-14 |
+| sdk | github.com/internxt/sdk | `6007aeb57786431363442ae50c7ec9e121fa8e5b` | v1.29.4 | 2026-12-01 |
 
-> Note: the **released** CLI (v1.6.5) actually runs older published deps —
-> `@internxt/inxt-js@3.2.2`, `@internxt/sdk@1.17.5`, `@internxt/lib@1.4.2`
-> (present in `og/node_modules`). The source repos above are slightly ahead.
-> Behaviour we ported matches the runtime versions; check both if something differs.
+> Note: the sdk pin is v1.29.4, the version cli v1.6.13 depends on, not sdk
+> master (1.30.0 at the time). What changed from the previous baseline
+> (cli v1.6.7 / sdk v1.17.17) and how ixr followed is in
+> [docs/UPSTREAM-SYNC-1.6.13.md](docs/UPSTREAM-SYNC-1.6.13.md).
 
 ## Missing commands
 
@@ -62,7 +62,8 @@ diff upstream against them to find changes worth pulling in.
 - Multi-shard parallel download (we download shards sequentially).
 
 ### WebDAV
-- `COPY` and `PROPPATCH` return `501` (og also stubs COPY; PROPPATCH unimplemented).
+- `COPY` returns `501` (og also stubs it). `PROPPATCH` is answered like og: a
+  207 refusing every property (no custom property store).
 - `--timeout` is accepted but not wired to a request-timeout layer (og sets
   `server.requestTimeout`). Add a tower `TimeoutLayer` if needed.
 - No local drive cache / path→uuid database (og uses sqlite); every resolution walks

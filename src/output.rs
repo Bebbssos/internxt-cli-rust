@@ -102,11 +102,70 @@ pub fn progress_bar(total: u64, verb: &str) -> ProgressBar {
     pb
 }
 
-/// Terminal error output as a JSON object (used by main's error handler).
-pub fn emit_error(message: &str) {
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({ "success": false, "message": message }))
-            .unwrap_or_default()
-    );
+/// Terminal error output as a JSON object (used by main's error handler), with
+/// an optional machine-readable `code` (og adds `code: "CLIENT_VERSION_UNSUPPORTED"`
+/// to its JSON errors).
+pub fn emit_error_with_code(message: &str, code: Option<&str>) {
+    let mut v = serde_json::json!({ "success": false, "message": message });
+    if let Some(code) = code {
+        v["code"] = serde_json::Value::from(code);
+    }
+    println!("{}", serde_json::to_string(&v).unwrap_or_default());
+}
+
+/// Whether `err` is Internxt refusing this client's version
+/// (`errorCode: CLIENT_VERSION_UNSUPPORTED`). Retrying cannot help, and the
+/// session is still valid, so callers stop instead of retrying and never treat
+/// it as a credentials problem.
+pub fn is_version_unsupported(err: &anyhow::Error) -> bool {
+    internxt_core::error::is_client_version_unsupported(err)
+}
+
+/// The message and JSON `code` for a command's fatal error. A version refusal
+/// gets an explanation instead of the raw HTTP error (og
+/// `ClientVersionUnsupportedError`).
+pub fn describe_fatal(err: &anyhow::Error) -> (String, Option<&'static str>) {
+    if !is_version_unsupported(err) {
+        return (format!("{err:#}"), None);
+    }
+    let detail = err
+        .chain()
+        .filter_map(|e| e.downcast_ref::<internxt_core::ApiError>())
+        .find_map(|e| e.detail().map(str::to_string));
+    let mut msg = String::from("Internxt no longer accepts this client version.");
+    if let Some(d) = detail {
+        msg.push_str(&format!(" [{d}]"));
+    }
+    msg.push_str(&format!(
+        " Installed: ixr {}. Update with `ixr update` and try again; your login is kept.",
+        env!("CARGO_PKG_VERSION")
+    ));
+    (msg, Some(internxt_core::error::CLIENT_VERSION_UNSUPPORTED))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::describe_fatal;
+    use internxt_core::ApiError;
+
+    #[test]
+    fn version_refusal_gets_explained_and_coded() {
+        let e = anyhow::Error::new(ApiError::new(
+            "getFolderMeta",
+            http::StatusCode::FORBIDDEN,
+            r#"{"message":"Please update","errorCode":"CLIENT_VERSION_UNSUPPORTED"}"#,
+        ));
+        let (msg, code) = describe_fatal(&e);
+        assert_eq!(code, Some("CLIENT_VERSION_UNSUPPORTED"));
+        assert!(msg.contains("no longer accepts this client version"), "{msg}");
+        assert!(msg.contains("[Please update]"), "{msg}");
+        assert!(msg.contains("your login is kept"), "{msg}");
+    }
+
+    #[test]
+    fn other_errors_print_as_before() {
+        let (msg, code) = describe_fatal(&anyhow::anyhow!("File not found: x").context("upload"));
+        assert_eq!(code, None);
+        assert_eq!(msg, "upload: File not found: x");
+    }
 }

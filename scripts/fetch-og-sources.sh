@@ -28,14 +28,14 @@ clone_pin() {
   echo "   $name -> $(git -C "$name" rev-parse --short HEAD)"
 }
 
-clone_pin cli     https://github.com/internxt/cli.git     d977ab5e8ad176f572bd821e0c759219eae9522d  # v1.6.7
-clone_pin inxt-js https://github.com/internxt/inxt-js.git 855ed28c492ada9048d730d3de727f0d1732f5c2  # v3.3.5
-clone_pin lib     https://github.com/internxt/lib.git     accd5890b22b0ab4719ef5f333545eb3eee4b5d2  # v1.5.1
-clone_pin sdk     https://github.com/internxt/sdk.git     efc30f28b09bf491dc6afdcba10998190ca8afae  # v1.17.17
+clone_pin cli     https://github.com/internxt/cli.git     a1d48924a3908ea6f775ad09b6da2c99265e8107  # v1.6.13
+clone_pin inxt-js https://github.com/internxt/inxt-js.git d5e81255725f8f6a241279da86fd05aa54b59724  # v3.3.6
+clone_pin lib     https://github.com/internxt/lib.git     3b185c8788e204b2ddaa75a96aedf8be6d1700b7  # v1.5.2
+clone_pin sdk     https://github.com/internxt/sdk.git     6007aeb57786431363442ae50c7ec9e121fa8e5b  # v1.29.4
 
 # Published CLI + its runtime deps (gives og/node_modules/@internxt/* at the
 # versions the released CLI actually runs).
-echo "== installing @internxt/cli@1.6.7 into og/node_modules =="
-npm install --no-save --prefix . @internxt/cli@1.6.7
+echo "== installing @internxt/cli@1.6.13 into og/node_modules =="
+npm install --no-save --prefix . @internxt/cli@1.6.13
 
 echo "Done. Reference sources are in ./og (git-ignored)."

@@ -664,6 +664,12 @@ struct UploadFileArgs {
     /// spooled to a temp file to learn its size.
     #[arg(short = 's', long)]
     size: Option<u64>,
+    /// Overwrite the file if a file with the same name already exists in the
+    /// destination folder, instead of adding a second file with the same name.
+    /// The existing entry keeps its uuid, except when the new content is empty
+    /// (an empty file can't replace content in place, so it is recreated).
+    #[arg(short = 'o', long, default_value_t = false)]
+    overwrite: bool,
     #[command(flatten)]
     limit: upload_limit::UploadLimitArgs,
 }
@@ -1448,6 +1454,7 @@ async fn do_upload_file(args: UploadFileArgs) -> Result<()> {
         args.stdin,
         args.name.as_deref(),
         args.size,
+        args.overwrite,
         &args.limit,
     )
     .await
@@ -1672,10 +1679,11 @@ async fn main() {
     output::set_non_interactive(cli.non_interactive);
     output::set_no_timeout(cli.no_timeout);
     if let Err(e) = run(cli).await {
+        let (message, code) = output::describe_fatal(&e);
         if output::is_json() {
-            output::emit_error(&format!("{e:#}"));
+            output::emit_error_with_code(&message, code);
         } else {
-            eprintln!("✕ Error: {e:#}");
+            eprintln!("✕ Error: {message}");
         }
         std::process::exit(1);
     }

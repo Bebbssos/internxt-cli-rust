@@ -43,6 +43,16 @@ fn random_uuid() -> String {
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
+/// A stable entity tag for a Drive item: the same item in the same state
+/// always gets the same tag, and any content or metadata change (size,
+/// timestamps) gives a new one (og `WebDavUtils.getItemETag`, a sha256 over the
+/// identifying fields). Returned unquoted; callers add the quotes.
+fn item_etag(uuid: &str, size: Option<u64>, updated_at: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let size = size.map(|s| s.to_string()).unwrap_or_else(|| "-".to_string());
+    hex::encode(Sha256::digest(format!("{uuid}|{size}|{updated_at}")))
+}
+
 fn content_type_for(name: &str) -> String {
     mime_guess::from_path(name)
         .first_raw()
@@ -55,11 +65,11 @@ fn content_type_for(name: &str) -> String {
 pub fn options(req: Request) -> Result<Response, AppError> {
     let resource = Resource::parse(req.uri().path());
     let allow = if resource.url == "/" {
-        "DELETE, GET, HEAD, LOCK, MKCOL, MOVE, OPTIONS, PROPFIND, PUT, UNLOCK"
+        "DELETE, GET, HEAD, LOCK, MKCOL, MOVE, OPTIONS, PROPFIND, PROPPATCH, PUT, UNLOCK"
     } else if resource.is_dir_hint {
-        "DELETE, HEAD, LOCK, MKCOL, MOVE, OPTIONS, PROPFIND, UNLOCK"
+        "DELETE, HEAD, LOCK, MKCOL, MOVE, OPTIONS, PROPFIND, PROPPATCH, UNLOCK"
     } else {
-        "DELETE, GET, HEAD, LOCK, MOVE, OPTIONS, PROPFIND, PUT, UNLOCK"
+        "DELETE, GET, HEAD, LOCK, MOVE, OPTIONS, PROPFIND, PROPPATCH, PUT, UNLOCK"
     };
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -128,7 +138,7 @@ pub async fn propfind(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
             &content_type_for(&f.display_name()),
             &f.updated_at,
             f.size,
-            &random_uuid(),
+            &item_etag(&f.uuid, Some(f.size), &f.updated_at),
         ),
         DriveItem::Folder(folder) => {
             let mut out = xml::folder_response(&resource.url, &folder.plain_name, &folder.updated_at);
@@ -178,7 +188,7 @@ async fn folder_children(
             &content_type_for(&name),
             &f.updated_at,
             f.size,
-            &random_uuid(),
+            &item_etag(&f.uuid, Some(f.size), &f.updated_at),
         ));
     }
     Ok(out)
@@ -192,6 +202,11 @@ pub async fn get(ctx: &Ctx, req: Request, head_only: bool) -> Result<Response, A
         .get("range")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let if_range = req
+        .headers()
+        .get("if-range")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string());
     let resource = Resource::parse(req.uri().path());
     let creds = ctx.creds();
     let token = &creds.token;
@@ -210,7 +225,13 @@ pub async fn get(ctx: &Ctx, req: Request, head_only: bool) -> Result<Response, A
     let file = match item {
         Some(DriveItem::File(f)) => f,
         // HEAD on a collection is allowed (200, no body); GET is not.
-        Some(DriveItem::Folder(_)) if head_only => return Ok(status_response(StatusCode::OK)),
+        Some(DriveItem::Folder(f)) if head_only => {
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("ETag", format!("\"{}\"", item_etag(&f.uuid, None, &f.updated_at)))
+                .body(Body::empty())
+                .unwrap());
+        }
         Some(DriveItem::Folder(_)) => {
             return Err(AppError::not_found(format!(
                 "{} is a collection, use PROPFIND instead.",
@@ -226,6 +247,12 @@ pub async fn get(ctx: &Ctx, req: Request, head_only: bool) -> Result<Response, A
     };
 
     let size = file.size;
+    let etag = format!("\"{}\"", item_etag(&file.uuid, Some(size), &file.updated_at));
+    // RFC 9110 §13.1.5: with `If-Range`, the range only applies while the
+    // representation is unchanged. A stale validator (or a date, which we can't
+    // compare reliably) means the client must get the whole new file, not a
+    // slice of it spliced onto its old copy.
+    let range_header = range_header.filter(|_| if_range.as_deref().is_none_or(|v| v == etag));
     // Mirrors node: a Range header is only honored for a non-empty file; a
     // malformed or unsatisfiable range is a client error, not a silent
     // full-file fallback.
@@ -235,11 +262,18 @@ pub async fn get(ctx: &Ctx, req: Request, head_only: bool) -> Result<Response, A
     };
     let content_length = range.map(|(_, len)| len).unwrap_or(size);
 
-    let builder = Response::builder()
-        .status(StatusCode::OK)
+    // A honoured range is a 206 Partial Content naming the slice sent (og
+    // GET/HEAD handlers, cli 1.6.9); a 200 with a partial body corrupts clients
+    // that resume or seek.
+    let mut builder = Response::builder()
+        .status(if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
         .header("Content-Type", "application/octet-stream")
         .header("Content-Length", content_length.to_string())
-        .header("Accept-Ranges", "bytes");
+        .header("Accept-Ranges", "bytes")
+        .header("ETag", etag);
+    if let Some((start, len)) = range {
+        builder = builder.header("Content-Range", format!("bytes {start}-{}/{size}", start + len - 1));
+    }
 
     if head_only || size == 0 {
         return Ok(builder.body(Body::empty()).unwrap());
@@ -292,7 +326,8 @@ impl RangeError {
             RangeError::Unsatisfiable => AppError::new(
                 StatusCode::RANGE_NOT_SATISFIABLE,
                 format!("Unsatisfiable Range-Request. {detail}"),
-            ),
+            )
+            .with_header("Content-Range", format!("bytes */{total}")),
         }
     }
 }
@@ -659,12 +694,35 @@ pub async fn mv(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| AppError::bad_request("Destination header not received"))?
         .to_string();
+    // RFC 4918 §10.6: `Overwrite` defaults to T.
+    let overwrite = req
+        .headers()
+        .get("overwrite")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| !v.trim().eq_ignore_ascii_case("F"))
+        .unwrap_or(true);
 
     let resource = Resource::parse(req.uri().path());
     let dest = Resource::parse(&strip_destination_host(&destination));
     let creds = ctx.creds();
     let token = &creds.token;
     let api = DriveApi::for_credentials(&creds);
+
+    // Reject impossible targets before touching anything: the root, the source
+    // itself, an ancestor of the source (replacing it would delete the source
+    // with it), or a path inside the source (a folder can't contain itself).
+    let is_prefix = |a: &[String], b: &[String]| a.len() <= b.len() && b[..a.len()] == *a;
+    if dest.components.is_empty() || resource.components.is_empty() {
+        return Err(AppError::forbidden("Cannot move to or from the root collection"));
+    }
+    if is_prefix(&dest.components, &resource.components)
+        || is_prefix(&resource.components, &dest.components)
+    {
+        return Err(AppError::forbidden(format!(
+            "Cannot move '{}' onto itself, an ancestor or a path inside it",
+            resource.url
+        )));
+    }
 
     let item = resource::resolve_item(
         &api,
@@ -685,53 +743,129 @@ pub async fn mv(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
         return Err(AppError::forbidden("Cannot move/rename a virtual (`//`/`//backups`) folder"));
     }
 
-    let same_dir = resource.parent_path == dest.parent_path;
-
-    if same_dir {
-        rename_to(&api, token, &item, &dest.name).await?;
-    } else {
-        // Resolve (or create) the destination parent, then move + maybe rename.
-        let dest_parent_components = &dest.components[..dest.components.len().saturating_sub(1)];
-        let dest_parent = match resource::resolve_folder(
-            &api,
-            token,
-            &ctx.root_folder,
-            &ctx.root_updated_at,
-            dest_parent_components,
-            &ctx.cache,
-        )
-        .await?
-        {
-            Some(p) => p,
-            None => create_parents(ctx, &api, token, dest_parent_components).await?,
-        };
-        if tree::is_virtual(&dest_parent.uuid) {
-            return Err(AppError::forbidden("Cannot move into a virtual (`//`/`//backups`) folder"));
-        }
-
-        match &item {
-            DriveItem::Folder(f) => {
-                api.move_folder(token, &f.uuid, &dest_parent.uuid).await?;
-            }
-            DriveItem::File(f) => {
-                api.move_file(token, &f.uuid, &dest_parent.uuid).await?;
-            }
-        }
-        // Rename if the destination name differs from the source name.
-        let current_name = match &item {
-            DriveItem::Folder(f) => f.plain_name.clone(),
-            DriveItem::File(f) => f.display_name(),
-        };
-        if current_name != dest.name {
-            rename_to(&api, token, &item, &dest.name).await?;
-        }
+    // Resolve (or create) the destination parent and check it before any
+    // destination is replaced, so a refused or failing move loses nothing.
+    let dest_parent_components = &dest.components[..dest.components.len() - 1];
+    let dest_parent = match resource::resolve_folder(
+        &api,
+        token,
+        &ctx.root_folder,
+        &ctx.root_updated_at,
+        dest_parent_components,
+        &ctx.cache,
+    )
+    .await?
+    {
+        Some(p) => p,
+        None => create_parents(ctx, &api, token, dest_parent_components).await?,
+    };
+    if tree::is_virtual(&dest_parent.uuid) {
+        return Err(AppError::forbidden("Cannot move into a virtual (`//`/`//backups`) folder"));
     }
 
-    // Moving/renaming changes the source and destination parent listings
-    // (folder or file); the affected parent uuids aren't all known here, so
-    // clear the whole cache.
+    // A destination already mapped to another resource: 412 with Overwrite: F;
+    // otherwise it is replaced and the answer is 204 instead of 201 (og MOVE
+    // handler, cli 1.6.9). It is moved to the trash first (never hard-deleted
+    // yet), so a failing move can put it back.
+    let existing_dest = resource::resolve_item(
+        &api,
+        token,
+        &ctx.root_folder,
+        &ctx.root_updated_at,
+        &dest,
+        &ctx.cache,
+    )
+    .await?
+    .filter(|d| d.uuid() != item.uuid());
+    if let Some(d) = &existing_dest {
+        if !overwrite {
+            return Err(AppError::new(
+                StatusCode::PRECONDITION_FAILED,
+                format!("Destination '{}' already exists", dest.url),
+            ));
+        }
+        if tree::is_virtual(d.uuid()) {
+            return Err(AppError::forbidden("Cannot replace a virtual (`//`/`//backups`) folder"));
+        }
+        log(&format!("[MOVE] Destination '{}' already exists, overwriting it", dest.url));
+        let kind = if d.is_folder() { "folder" } else { "file" };
+        api.trash_items(token, json!([{ "uuid": d.uuid(), "type": kind }]))
+            .await?;
+    }
+
+    let moved = move_and_rename(&api, token, &item, &resource, &dest, &dest_parent.uuid).await;
     ctx.cache.clear();
-    Ok(status_response(StatusCode::NO_CONTENT))
+
+    match (moved, existing_dest) {
+        (Ok(()), Some(d)) => {
+            if ctx.config.delete_permanently {
+                // The replaced item is in the trash; honour --delete-permanently
+                // now that the move went through. Best-effort: it is already gone
+                // from the client's view either way.
+                let res = if d.is_folder() {
+                    api.delete_folder(token, d.uuid()).await
+                } else {
+                    api.delete_file(token, d.uuid()).await
+                };
+                if let Err(e) = res {
+                    crate::serve::log::warn(&format!(
+                        "[MOVE] replaced '{}' left in the trash, permanent delete failed: {e:#}",
+                        dest.url
+                    ));
+                }
+            }
+            Ok(status_response(StatusCode::NO_CONTENT))
+        }
+        (Ok(()), None) => Ok(status_response(StatusCode::CREATED)),
+        (Err(e), Some(d)) => {
+            // Put the replaced destination back where it was.
+            let restored = if d.is_folder() {
+                api.move_folder(token, d.uuid(), &dest_parent.uuid).await.map(|_| ())
+            } else {
+                api.move_file(token, d.uuid(), &dest_parent.uuid).await.map(|_| ())
+            };
+            if let Err(r) = restored {
+                crate::serve::log::warn(&format!(
+                    "[MOVE] move failed and restoring the replaced '{}' from the trash also \
+                     failed: {r:#}",
+                    dest.url
+                ));
+            }
+            Err(e.into())
+        }
+        (Err(e), None) => Err(e.into()),
+    }
+}
+
+/// Move `item` (at `resource`) to `dest` under `dest_parent_uuid`: a rename
+/// within the same folder, otherwise a move plus a rename when the name changes.
+async fn move_and_rename(
+    api: &DriveApi,
+    token: &str,
+    item: &DriveItem,
+    resource: &Resource,
+    dest: &Resource,
+    dest_parent_uuid: &str,
+) -> Result<()> {
+    if resource.parent_path == dest.parent_path {
+        return rename_to(api, token, item, &dest.name).await;
+    }
+    match item {
+        DriveItem::Folder(f) => {
+            api.move_folder(token, &f.uuid, dest_parent_uuid).await?;
+        }
+        DriveItem::File(f) => {
+            api.move_file(token, &f.uuid, dest_parent_uuid).await?;
+        }
+    }
+    let current_name = match item {
+        DriveItem::Folder(f) => f.plain_name.clone(),
+        DriveItem::File(f) => f.display_name(),
+    };
+    if current_name != dest.name {
+        rename_to(api, token, item, &dest.name).await?;
+    }
+    Ok(())
 }
 
 /// Rename a Drive item to `new_name` (file names split into plainName + type).
@@ -766,9 +900,40 @@ fn strip_destination_host(dest: &str) -> String {
     dest.to_string()
 }
 
+// ---- PROPPATCH ----
+
+/// Refuse every property change with a 207 Multi-Status (see `proppatch`).
+/// 404 when the resource doesn't exist, as og.
+pub async fn proppatch(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
+    let resource = Resource::parse(req.uri().path());
+    // Bodies are tiny XML documents; cap what we buffer anyway.
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|e| AppError::bad_request(format!("Unreadable PROPPATCH body: {e}")))?;
+    let creds = ctx.creds();
+    let api = DriveApi::for_credentials(&creds);
+    let item = resource::resolve_item(
+        &api,
+        &creds.token,
+        &ctx.root_folder,
+        &ctx.root_updated_at,
+        &resource,
+        &ctx.cache,
+    )
+    .await?;
+    if item.is_none() {
+        return Err(AppError::not_found(format!(
+            "Resource not found on Internxt Drive at {}",
+            resource.url
+        )));
+    }
+    let props = super::proppatch::requested_properties(&String::from_utf8_lossy(&bytes));
+    Ok(multistatus_response(&super::proppatch::forbidden_multistatus(&resource.url, &props)))
+}
+
 // ---- LOCK / UNLOCK ----
 
-pub async fn lock(req: Request) -> Result<Response, AppError> {
+pub async fn lock(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     let token = format!("opaquelocktoken:{}", random_uuid());
     let (parts, body) = req.into_parts();
     let depth = parts
@@ -788,10 +953,34 @@ pub async fn lock(req: Request) -> Result<Response, AppError> {
     // the connection alive for the client's next (pipelined) request.
     drain_body(body).await;
 
+    // RFC 4918 §9.10.1: locking an unmapped URL creates a lock-null resource and
+    // is answered 201 Created; locking an existing resource is 200 (og, cli 1.6.9).
+    let resource = Resource::parse(&path);
+    let creds = ctx.creds();
+    let api = DriveApi::for_credentials(&creds);
+    // The status is advisory: if the lookup fails, still grant the lock (as
+    // before this lookup existed) rather than failing the client's LOCK.
+    let exists = match resource::resolve_item(
+        &api,
+        &creds.token,
+        &ctx.root_folder,
+        &ctx.root_updated_at,
+        &resource,
+        &ctx.cache,
+    )
+    .await
+    {
+        Ok(item) => item.is_some(),
+        Err(e) => {
+            crate::serve::log::warn(&format!("[LOCK] lookup of {path} failed, granting anyway: {e:#}"));
+            true
+        }
+    };
+
     log(&format!("[LOCK] Granted lock token {token} for {path}"));
     let body = xml::lock_discovery(&token, &path, &depth, &timeout);
     Ok(Response::builder()
-        .status(StatusCode::OK)
+        .status(if exists { StatusCode::OK } else { StatusCode::CREATED })
         .header("Lock-Token", format!("<{token}>"))
         .header("Content-Type", "application/xml; charset=\"utf-8\"")
         .body(Body::from(body))
@@ -887,4 +1076,36 @@ fn multistatus_response(body: &str) -> Response {
         .header("Content-Type", "application/xml; charset=\"utf-8\"")
         .body(Body::from(body.to_string()))
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn etag_is_stable_and_tracks_changes() {
+        let a = item_etag("u", Some(10), "2026-12-15T20:00:00Z");
+        assert_eq!(a, item_etag("u", Some(10), "2026-12-15T20:00:00Z"));
+        assert_ne!(a, item_etag("u", Some(11), "2026-12-15T20:00:00Z"));
+        assert_ne!(a, item_etag("u", Some(10), "2026-12-15T20:00:01Z"));
+        assert_ne!(a, item_etag("v", Some(10), "2026-12-15T20:00:00Z"));
+        assert_eq!(a.len(), 64);
+    }
+
+    #[test]
+    fn range_parsing() {
+        assert!(matches!(parse_range("bytes=0-9", 100), Ok((0, 10))));
+        assert!(matches!(parse_range("bytes=-10", 100), Ok((90, 10))));
+        assert!(matches!(parse_range("bytes=95-", 100), Ok((95, 5))));
+        assert!(matches!(parse_range("bytes=200-", 100), Err(RangeError::Unsatisfiable)));
+        assert!(matches!(parse_range("items=0-1", 100), Err(RangeError::Malformed)));
+        assert!(matches!(parse_range("bytes=0-1,4-5", 100), Err(RangeError::Malformed)));
+    }
+
+    #[test]
+    fn unsatisfiable_range_names_the_size() {
+        let e = RangeError::Unsatisfiable.into_app_error("bytes=200-", 100);
+        assert_eq!(e.status.as_u16(), 416);
+        assert!(e.headers.iter().any(|(n, v)| *n == "Content-Range" && v == "bytes */100"));
+    }
 }

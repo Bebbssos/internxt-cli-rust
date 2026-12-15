@@ -8,6 +8,7 @@
 
 mod cache;
 mod handlers;
+mod proppatch;
 mod resource;
 mod xml;
 
@@ -107,11 +108,21 @@ impl Ctx {
 pub struct AppError {
     status: StatusCode,
     message: String,
+    /// Extra response headers (`Retry-After`, `Content-Range` on a 416, ...).
+    headers: Vec<(&'static str, String)>,
 }
+
+/// `Retry-After` sent with a 503 for a transient upstream failure (og
+/// `DEFAULT_RETRY_AFTER_SECONDS`).
+const RETRY_AFTER_SECONDS: u32 = 5;
 
 impl AppError {
     pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        AppError { status, message: message.into() }
+        AppError { status, message: message.into(), headers: Vec::new() }
+    }
+    pub fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((name, value.into()));
+        self
     }
     pub fn not_found(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, msg)
@@ -133,10 +144,46 @@ impl AppError {
     }
 }
 
-/// Any internal error (network, API, IO) becomes a 500.
+/// Map an internal error to the status a WebDAV client should see (og
+/// `ErrorUtils.toWebDavStatus`):
+///
+/// * Internxt refused this client version -> 403 with an explanation.
+/// * An upstream 408/425/429/5xx, or an upstream error without a body (proxy,
+///   gateway) -> 503 + `Retry-After`: transient, so clients retry instead of
+///   concluding the item is gone (a false 404 makes sync clients delete local
+///   copies).
+/// * An upstream 401/403 -> 502: our session's problem, not the WebDAV client's
+///   credentials, so it must not look like a WebDAV auth failure.
+/// * Any other upstream status (404, 409, 402, ...) is passed through.
+/// * No upstream status at all (network, IO) -> 500.
 impl From<anyhow::Error> for AppError {
     fn from(e: anyhow::Error) -> Self {
-        AppError::internal(format!("{e:#}"))
+        let message = format!("{e:#}");
+        if crate::output::is_version_unsupported(&e) {
+            return AppError::forbidden(crate::output::describe_fatal(&e).0);
+        }
+        let Some(api) = e.chain().find_map(|c| c.downcast_ref::<internxt_core::ApiError>()) else {
+            return AppError::internal(message);
+        };
+        let code = api.status_code();
+        // A body that isn't the API's JSON (empty, or a proxy/CDN HTML page)
+        // didn't come from the Drive API, so its status says nothing about the
+        // item: treat it as transient rather than pass a 404 through.
+        let api_body = serde_json::from_str::<serde_json::Value>(api.body())
+            .map(|v| v.is_object())
+            .unwrap_or(false);
+        let transient = matches!(code, 408 | 425 | 429) || code >= 500 || !api_body;
+        if transient {
+            return AppError::new(StatusCode::SERVICE_UNAVAILABLE, message)
+                .with_header("Retry-After", RETRY_AFTER_SECONDS.to_string());
+        }
+        if matches!(code, 401 | 403) {
+            return AppError::new(StatusCode::BAD_GATEWAY, message);
+        }
+        match StatusCode::from_u16(code) {
+            Ok(s) if s.is_client_error() => AppError::new(s, message),
+            _ => AppError::internal(message),
+        }
     }
 }
 
@@ -148,11 +195,13 @@ impl IntoResponse for AppError {
             self.message
         ));
         let body = xml::error(&self.message);
-        Response::builder()
+        let mut builder = Response::builder()
             .status(self.status)
-            .header("Content-Type", "application/xml; charset=\"utf-8\"")
-            .body(Body::from(body))
-            .unwrap()
+            .header("Content-Type", "application/xml; charset=\"utf-8\"");
+        for (name, value) in &self.headers {
+            builder = builder.header(*name, value.as_str());
+        }
+        builder.body(Body::from(body)).unwrap()
     }
 }
 
@@ -298,7 +347,7 @@ async fn dispatch(State(ctx): State<Arc<Ctx>>, req: Request) -> Response {
         "MKCOL" => handlers::mkcol(&ctx, req).await,
         "DELETE" => handlers::delete(&ctx, req).await,
         "MOVE" => handlers::mv(&ctx, req).await,
-        "LOCK" => handlers::lock(req).await,
+        "LOCK" => handlers::lock(&ctx, req).await,
         "UNLOCK" => {
             // No body expected, but drain defensively to preserve keep-alive.
             handlers::drain_body(req.into_body()).await;
@@ -308,14 +357,7 @@ async fn dispatch(State(ctx): State<Arc<Ctx>>, req: Request) -> Response {
             handlers::unsupported(req, StatusCode::NOT_IMPLEMENTED, "COPY is not implemented yet.")
                 .await
         }
-        "PROPPATCH" => {
-            handlers::unsupported(
-                req,
-                StatusCode::NOT_IMPLEMENTED,
-                "PROPPATCH is not implemented yet.",
-            )
-            .await
-        }
+        "PROPPATCH" => handlers::proppatch(&ctx, req).await,
         other => {
             let msg = format!("Method {other} not allowed");
             handlers::unsupported(req, StatusCode::METHOD_NOT_ALLOWED, msg).await
@@ -441,4 +483,45 @@ fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr> {
         .map_err(|e| anyhow!("failed to resolve {host}:{port}: {e}"))?
         .next()
         .ok_or_else(|| anyhow!("no address resolved for {host}:{port}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use internxt_core::ApiError;
+
+    fn api_err(code: u16, body: &str) -> anyhow::Error {
+        anyhow::Error::new(ApiError::new("x", StatusCode::from_u16(code).unwrap(), body))
+            .context("while resolving")
+    }
+
+    fn mapped(e: anyhow::Error) -> (u16, Option<String>) {
+        let a = AppError::from(e);
+        let retry = a.headers.iter().find(|(n, _)| *n == "Retry-After").map(|(_, v)| v.clone());
+        (a.status.as_u16(), retry)
+    }
+
+    #[test]
+    fn upstream_errors_map_like_og() {
+        assert_eq!(mapped(api_err(500, r#"{"message":"boom"}"#)), (503, Some("5".into())));
+        assert_eq!(mapped(api_err(429, r#"{"message":"slow down"}"#)), (503, Some("5".into())));
+        assert_eq!(mapped(api_err(404, "")), (503, Some("5".into())));
+        assert_eq!(mapped(api_err(404, "<html>Not Found</html>")), (503, Some("5".into())));
+        assert_eq!(mapped(api_err(401, r#"{"message":"jwt"}"#)), (502, None));
+        assert_eq!(mapped(api_err(403, r#"{"message":"no"}"#)), (502, None));
+        assert_eq!(mapped(api_err(409, r#"{"message":"exists"}"#)), (409, None));
+        assert_eq!(mapped(api_err(404, r#"{"message":"gone"}"#)), (404, None));
+        assert_eq!(mapped(anyhow::anyhow!("connection reset")), (500, None));
+    }
+
+    #[test]
+    fn version_refusal_is_403_with_explanation() {
+        let e = api_err(
+            403,
+            r#"{"message":"Update required","errorCode":"CLIENT_VERSION_UNSUPPORTED"}"#,
+        );
+        let a = AppError::from(e);
+        assert_eq!(a.status.as_u16(), 403);
+        assert!(a.message.contains("no longer accepts this client version"), "{}", a.message);
+    }
 }
