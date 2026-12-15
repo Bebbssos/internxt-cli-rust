@@ -204,22 +204,6 @@ pub(crate) fn walk_local(
     }
 }
 
-/// Extract the EXISTS items from one folder-content page (`.folders`/`.files` for
-/// personal, `.result` for workspace), filtering trashed entries.
-fn page_items(page: &Value, key: &str) -> Vec<Value> {
-    page.get(key)
-        .or_else(|| page.get("result"))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|item| {
-            let status = item.get("status").and_then(|s| s.as_str()).unwrap_or("");
-            status.is_empty() || status == "EXISTS"
-        })
-        .collect()
-}
-
 /// Recursively build the remote tree rooted at `root_uuid`. Returns a
 /// rel-path → RemoteFile map and a rel-path → folder-uuid map (with `""` = root).
 pub(crate) async fn build_remote_tree(
@@ -233,12 +217,9 @@ pub(crate) async fn build_remote_tree(
 
     let mut stack = vec![(String::new(), root_uuid.to_string())];
     while let Some((rel, uuid)) = stack.pop() {
-        // Subfolders (paginated).
-        let mut offset = 0u32;
-        loop {
-            let page = api.get_folder_subfolders(token, &uuid, offset).await?;
-            let items = page_items(&page, "folders");
-            let got = items.len() as u32;
+        // Subfolders (all pages).
+        {
+            let items = api.list_folder_subfolders(token, &uuid).await?;
             for it in &items {
                 let name = it.get("plainName").and_then(|s| s.as_str()).unwrap_or("");
                 let cuuid = it.get("uuid").and_then(|s| s.as_str()).unwrap_or("");
@@ -249,17 +230,10 @@ pub(crate) async fn build_remote_tree(
                 dirs.insert(crel.clone(), cuuid.to_string());
                 stack.push((crel, cuuid.to_string()));
             }
-            if got < 50 {
-                break;
-            }
-            offset += got;
         }
-        // Subfiles (paginated).
-        let mut offset = 0u32;
-        loop {
-            let page = api.get_folder_subfiles(token, &uuid, offset).await?;
-            let items = page_items(&page, "files");
-            let got = items.len() as u32;
+        // Subfiles (all pages).
+        {
+            let items = api.list_folder_subfiles(token, &uuid).await?;
             for it in &items {
                 let plain = it.get("plainName").and_then(|s| s.as_str()).unwrap_or("");
                 let ftype = it.get("type").and_then(|s| s.as_str()).unwrap_or("");
@@ -294,10 +268,6 @@ pub(crate) async fn build_remote_tree(
                     },
                 );
             }
-            if got < 50 {
-                break;
-            }
-            offset += got;
         }
     }
     Ok((files, dirs))

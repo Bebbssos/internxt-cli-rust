@@ -227,7 +227,7 @@ pub async fn usage() -> Result<()> {
     } else {
         human_file_size(space_limit as f64)
     };
-    let upload_str = match upload_limit {
+    let upload_str = match upload_limit.max_upload_file_size {
         Some(b) => human_file_size(b as f64),
         None => "Unlimited".to_string(),
     };
@@ -265,7 +265,7 @@ pub async fn usage() -> Result<()> {
                 "spaceLimit": space_limit,
                 "spaceLimitInfinite": space_infinite,
                 "usedPercent": used_percent,
-                "uploadFileLimit": upload_limit,
+                "uploadFileLimit": upload_limit.max_upload_file_size,
             }
         }),
     );
@@ -328,37 +328,11 @@ async fn collect_all(
     folder_uuid: &str,
     folders: bool,
 ) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
-    let mut offset: u32 = 0;
-    loop {
-        let page = if folders {
-            api.get_folder_subfolders(token, folder_uuid, offset).await?
-        } else {
-            api.get_folder_subfiles(token, folder_uuid, offset).await?
-        };
-        let key = if folders { "folders" } else { "files" };
-        // Personal endpoints return `.folders`/`.files`; workspace endpoints
-        // return `.result`.
-        let arr = page
-            .get(key)
-            .or_else(|| page.get("result"))
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let got = arr.len() as u32;
-        for item in arr {
-            // Keep EXISTS items; workspace results may omit `status`.
-            let status = str_field(&item, "status");
-            if status.is_empty() || status == "EXISTS" {
-                out.push(item);
-            }
-        }
-        if got < 50 {
-            break;
-        }
-        offset += got;
+    if folders {
+        api.list_folder_subfolders(token, folder_uuid).await
+    } else {
+        api.list_folder_subfiles(token, folder_uuid).await
     }
-    Ok(out)
 }
 
 /// Render a list/trash-list table for the given folders + files.
@@ -644,23 +618,7 @@ pub async fn trash_list(extended: bool) -> Result<()> {
 }
 
 async fn collect_trash(api: &DriveApi, token: &str, kind: &str) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
-    let mut offset: u32 = 0;
-    loop {
-        let page = api.trash_paginated(token, kind, offset).await?;
-        let arr = page
-            .get("result")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let got = arr.len() as u32;
-        out.extend(arr);
-        if got == 0 {
-            break;
-        }
-        offset += got;
-    }
-    Ok(out)
+    api.list_trash(token, kind).await
 }
 
 pub async fn trash_restore_file(

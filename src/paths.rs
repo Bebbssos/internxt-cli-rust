@@ -106,35 +106,11 @@ async fn list_children(
     folder_uuid: &str,
     folders: bool,
 ) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
-    let mut offset: u32 = 0;
-    loop {
-        let page = if folders {
-            api.get_folder_subfolders(token, folder_uuid, offset).await?
-        } else {
-            api.get_folder_subfiles(token, folder_uuid, offset).await?
-        };
-        let key = if folders { "folders" } else { "files" };
-        // Personal endpoints return `.folders`/`.files`; workspace ones `.result`.
-        let arr = page
-            .get(key)
-            .or_else(|| page.get("result"))
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let got = arr.len() as u32;
-        for item in arr {
-            let status = str_field(&item, "status");
-            if status.is_empty() || status == "EXISTS" {
-                out.push(item);
-            }
-        }
-        if got < 50 {
-            break;
-        }
-        offset += got;
+    if folders {
+        api.list_folder_subfolders(token, folder_uuid).await
+    } else {
+        api.list_folder_subfiles(token, folder_uuid).await
     }
-    Ok(out)
 }
 
 /// A path resolved to a concrete Drive item.
