@@ -1354,7 +1354,7 @@ fn prompt(msg: &str) -> Result<String> {
 }
 
 /// Resolve a required flag: use the given value, else prompt interactively
-/// (og's `CLIUtils.getValueFromFlag` fallback), else error in non-interactive mode.
+/// (upstream's `CLIUtils.getValueFromFlag` fallback), else error in non-interactive mode.
 fn required_or_prompt(value: Option<String>, flag: &str, prompt_msg: &str) -> Result<String> {
     match value {
         Some(v) => Ok(v),

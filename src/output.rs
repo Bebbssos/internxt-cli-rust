@@ -103,7 +103,7 @@ pub fn progress_bar(total: u64, verb: &str) -> ProgressBar {
 }
 
 /// Terminal error output as a JSON object (used by main's error handler), with
-/// an optional machine-readable `code` (og adds `code: "CLIENT_VERSION_UNSUPPORTED"`
+/// an optional machine-readable `code` (upstream adds `code: "CLIENT_VERSION_UNSUPPORTED"`
 /// to its JSON errors).
 pub fn emit_error_with_code(message: &str, code: Option<&str>) {
     let mut v = serde_json::json!({ "success": false, "message": message });
@@ -122,7 +122,7 @@ pub fn is_version_unsupported(err: &anyhow::Error) -> bool {
 }
 
 /// The message and JSON `code` for a command's fatal error. A version refusal
-/// gets an explanation instead of the raw HTTP error (og
+/// gets an explanation instead of the raw HTTP error (upstream
 /// `ClientVersionUnsupportedError`).
 pub fn describe_fatal(err: &anyhow::Error) -> (String, Option<&'static str>) {
     if !is_version_unsupported(err) {

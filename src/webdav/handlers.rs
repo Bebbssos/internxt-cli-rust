@@ -1,4 +1,4 @@
-//! WebDAV method handlers. Each mirrors the corresponding og/cli handler's
+//! WebDAV method handlers. Each mirrors the corresponding upstream/cli handler's
 //! observable behaviour (status codes, headers, XML body).
 //!
 //! Each handler takes a fresh credentials snapshot (`ctx.creds()`) at its start
@@ -45,7 +45,7 @@ fn random_uuid() -> String {
 
 /// A stable entity tag for a Drive item: the same item in the same state
 /// always gets the same tag, and any content or metadata change (size,
-/// timestamps) gives a new one (og `WebDavUtils.getItemETag`, a sha256 over the
+/// timestamps) gives a new one (upstream `WebDavUtils.getItemETag`, a sha256 over the
 /// identifying fields). Returned unquoted; callers add the quotes.
 fn item_etag(uuid: &str, size: Option<u64>, updated_at: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -262,7 +262,7 @@ pub async fn get(ctx: &Ctx, req: Request, head_only: bool) -> Result<Response, A
     };
     let content_length = range.map(|(_, len)| len).unwrap_or(size);
 
-    // A honoured range is a 206 Partial Content naming the slice sent (og
+    // A honoured range is a 206 Partial Content naming the slice sent (upstream
     // GET/HEAD handlers, cli 1.6.9); a 200 with a partial body corrupts clients
     // that resume or seek.
     let mut builder = Response::builder()
@@ -609,7 +609,7 @@ pub async fn mkcol(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     }
 
     // RFC 4918: MKCOL on an existing resource must fail with 405. Some clients
-    // (e.g. QNAP HBS) abort the whole backup job on a 2xx here (matches og).
+    // (e.g. QNAP HBS) abort the whole backup job on a 2xx here (matches upstream).
     let existing = resource::find_folder(&api, token, &parent.uuid, &resource.name, &ctx.cache)
         .await?
         .is_some();
@@ -764,7 +764,7 @@ pub async fn mv(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     }
 
     // A destination already mapped to another resource: 412 with Overwrite: F;
-    // otherwise it is replaced and the answer is 204 instead of 201 (og MOVE
+    // otherwise it is replaced and the answer is 204 instead of 201 (upstream MOVE
     // handler, cli 1.6.9). It is moved to the trash first (never hard-deleted
     // yet), so a failing move can put it back.
     let existing_dest = resource::resolve_item(
@@ -903,7 +903,7 @@ fn strip_destination_host(dest: &str) -> String {
 // ---- PROPPATCH ----
 
 /// Refuse every property change with a 207 Multi-Status (see `proppatch`).
-/// 404 when the resource doesn't exist, as og.
+/// 404 when the resource doesn't exist, as upstream.
 pub async fn proppatch(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     let resource = Resource::parse(req.uri().path());
     // Bodies are tiny XML documents; cap what we buffer anyway.
@@ -954,7 +954,7 @@ pub async fn lock(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     drain_body(body).await;
 
     // RFC 4918 §9.10.1: locking an unmapped URL creates a lock-null resource and
-    // is answered 201 Created; locking an existing resource is 200 (og, cli 1.6.9).
+    // is answered 201 Created; locking an existing resource is 200 (upstream, cli 1.6.9).
     let resource = Resource::parse(&path);
     let creds = ctx.creds();
     let api = DriveApi::for_credentials(&creds);

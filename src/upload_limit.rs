@@ -1,4 +1,4 @@
-//! Per-file upload size validation. Mirrors og's `UploadUtils.checkUploadSizeLimits`
+//! Per-file upload size validation. Mirrors upstream's `UploadUtils.checkUploadSizeLimits`
 //! (the plan's `maxUploadFileSize` from `GET /files/limits`) but with **no**
 //! hard-coded default cap: when the plan sets no limit, uploads are unbounded.
 //!
@@ -39,7 +39,7 @@ pub struct UploadLimitArgs {
 pub struct UploadLimit(Option<u64>);
 
 impl UploadLimit {
-    /// Reject when `size` exceeds the cap. Message mirrors og's wording.
+    /// Reject when `size` exceeds the cap. Message mirrors upstream's wording.
     pub fn check(&self, size: u64) -> Result<()> {
         if let Some(max) = self.0 {
             if size > max {
@@ -120,7 +120,7 @@ pub fn parse_size(s: &str) -> Result<u64> {
     Ok((num * mult).round() as u64)
 }
 
-/// Human-readable binary size for error messages (matches og's `humanFileSize`).
+/// Human-readable binary size for error messages (matches upstream's `humanFileSize`).
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     let mut val = bytes as f64;

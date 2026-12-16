@@ -8,19 +8,20 @@ Remaining work for the Rust port. For what's **already** implemented, see
 
 ## Upstream baseline (what we ported from)
 
-Reference sources live in `./og` (git-ignored). Fetch them with
-`./scripts/fetch-og-sources.sh`. The port is based on these exact commits —
+Reference sources live in `./upstream` (git-ignored). Fetch them with
+`./scripts/fetch-upstream-sources.sh`. The port is based on these exact commits —
 diff upstream against them to find changes worth pulling in.
 
 | Package | Repo | Pinned commit | Tag / version | Commit date |
 |---|---|---|---|---|
-| cli | github.com/internxt/cli | `a1d48924a3908ea6f775ad09b6da2c99265e8107` | v1.6.13 | 2026-12-14 |
+| cli | github.com/internxt/cli | `614d2433655ea07316e4f5306186770cbcfabd8c` | v1.6.13 | 2026-12-01 |
 | inxt-js | github.com/internxt/inxt-js | `d5e81255725f8f6a241279da86fd05aa54b59724` | v3.3.6 | 2026-11-13 |
-| lib | github.com/internxt/lib | `3b185c8788e204b2ddaa75a96aedf8be6d1700b7` | (master) v1.5.2 | 2026-12-14 |
-| sdk | github.com/internxt/sdk | `6007aeb57786431363442ae50c7ec9e121fa8e5b` | v1.29.4 | 2026-12-01 |
+| lib | github.com/internxt/lib | `76bb055332765beb65cb7cb519c9900a516af5a0` | v1.5.2 | 2026-07-30 |
+| sdk | github.com/internxt/sdk | `1ef1cdd97e4226b1674af7e4864f0d9fc169d066` | v1.29.1 | 2026-11-24 |
 
-> Note: the sdk pin is v1.29.4, the version cli v1.6.13 depends on, not sdk
-> master (1.30.0 at the time). What changed from the previous baseline
+> Note: every pin is a release tag. The sdk pin is v1.29.1, the version the
+> published cli 1.6.13 depends on (later cli commits bump it to 1.29.4, which
+> only changes auth registration fields and sharing). What changed from the previous baseline
 > (cli v1.6.7 / sdk v1.17.17) and how ixr followed is in
 > [docs/UPSTREAM-SYNC-1.6.13.md](docs/UPSTREAM-SYNC-1.6.13.md).
 
@@ -38,7 +39,7 @@ diff upstream against them to find changes worth pulling in.
 ### Auth
 - SSO login drops the kyber private key (universal link never carries it; the
   refresh endpoint returns it still-encrypted, no password to decrypt). ecc-only
-  workspaces work; hybrid-Kyber workspaces need `login-legacy`. Matches og.
+  workspaces work; hybrid-Kyber workspaces need `login-legacy`. Matches upstream.
 - Login with generated PGP/Kyber keys (`/auth/cli/login/access`). We use
   `/auth/login/access` WITHOUT keys; fine for existing accounts (the server
   returns the stored keys), but registration / key-update paths are unsupported.
@@ -47,9 +48,9 @@ diff upstream against them to find changes worth pulling in.
 - ~~Thumbnail generation + upload (`ThumbnailService`).~~ **Done** — core `thumbnail`
   module (feature `thumbnails`, default-on) decodes/resizes/encodes a 300x300 PNG via
   the `image` crate and `POST /files/thumbnail`; wired into `upload-file` + `upload-folder`
-  (best-effort, never fails the upload). Only image sources (jpg/png/webp/gif/tiff), as in og.
-  PDF thumbnails still TODO (og also never generates them — its PDF set is unused).
-  Serve backends (WebDAV/FUSE/SMB/NFS/SFTP) also upload thumbnails on write (og only
+  (best-effort, never fails the upload). Only image sources (jpg/png/webp/gif/tiff), as in upstream.
+  PDF thumbnails still TODO (upstream also never generates them — its PDF set is unused).
+  Serve backends (WebDAV/FUSE/SMB/NFS/SFTP) also upload thumbnails on write (upstream only
   does WebDAV; the rest are our backends). `IXR_THUMBNAILS=0` disables everywhere.
 - Retry with backoff on transient failures (`uploadFileWithRetry`, MAX_RETRIES/DELAYS_MS).
 - Upload size limit check (node enforces a per-file limit; see CLI README "40GB").
@@ -62,11 +63,11 @@ diff upstream against them to find changes worth pulling in.
 - Multi-shard parallel download (we download shards sequentially).
 
 ### WebDAV
-- `COPY` returns `501` (og also stubs it). `PROPPATCH` is answered like og: a
+- `COPY` returns `501` (upstream also stubs it). `PROPPATCH` is answered like upstream: a
   207 refusing every property (no custom property store).
-- `--timeout` is accepted but not wired to a request-timeout layer (og sets
+- `--timeout` is accepted but not wired to a request-timeout layer (upstream sets
   `server.requestTimeout`). Add a tower `TimeoutLayer` if needed.
-- No local drive cache / path→uuid database (og uses sqlite); every resolution walks
+- No local drive cache / path→uuid database (upstream uses sqlite); every resolution walks
   the folder tree. Fine for typical trees; could be slow for very large/deep folders.
 - ~~No thumbnail upload on PUT.~~ **Done** — PUT registers an image thumbnail like
   upload-file. A thumbnailable image is spooled to a temp file even in streaming mode
@@ -77,7 +78,7 @@ diff upstream against them to find changes worth pulling in.
   would avoid that (same math as the Download range item).
 - HTTPS lives behind the `webdav-tls` feature (rustls + rcgen self-signed / custom cert).
 
-### FUSE mount (`mount`, beyond og — no official equivalent)
+### FUSE mount (`mount`, beyond upstream — no official equivalent)
 - Writes buffer the whole file to a temp file and upload on `release` (Internxt has no
   partial update). `fsync` does **not** upload — a crash before `release` loses buffered
   writes. Could upload-on-fsync for durability at a re-upload cost.
@@ -92,7 +93,7 @@ diff upstream against them to find changes worth pulling in.
   only verified against `winfsp_wrs`'s API surface by reading its source; a real Windows +
   WinFsp run is the first real test.
 
-### SMB/CIFS (`serve smb`, beyond og — no official equivalent, experimental, feature default-off)
+### SMB/CIFS (`serve smb`, beyond upstream — no official equivalent, experimental, feature default-off)
 - Shares the whole-file write + streaming/ranged read model with FUSE; RMW of a large file
   materializes then re-uploads; no partial update.
 - Built on `smb-server`, pulled as a **git dependency** on a fork
@@ -110,6 +111,6 @@ diff upstream against them to find changes worth pulling in.
 - SDK-style request retry layer (node `SdkManager` maxRetries: 3).
 - Local drive cache (node uses better-sqlite3 / typeorm `internxt-cli-drive.db`).
 
-## Beyond-og feature ideas (not in the official CLI)
+## Beyond-upstream feature ideas (not in the official CLI)
 
 - sync-down `--delete=trash` → OS trash (needs a cross-platform trash lib; currently errors).

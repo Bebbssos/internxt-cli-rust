@@ -9,7 +9,7 @@
 >   - item 5: `upload-file --overwrite`
 >   - the WebDAV table: PROPPATCH 207, OPTIONS, MOVE `Overwrite`, LOCK 201/200,
 >     206 + `Content-Range`, stable ETags, 503/502 error mapping
->   - beyond og, from review:
+>   - beyond upstream, from review:
 >     - MOVE rejects the root, the source's own subtree and its ancestors
 >       before replacing anything, and restores the replaced item if the move
 >       fails
@@ -26,7 +26,7 @@
 > - **Decided:** item 4, keep workspaces as an ixr-only feature; the README and
 >   CLAUDE.md say so.
 > - **Not done:**
->   - **Item 9, SSO bind:** dropped. og still listens on all interfaces; only its
+>   - **Item 9, SSO bind:** dropped. Upstream still listens on all interfaces; only its
 >     redirect is fixed to `127.0.0.1`. Binding loopback by default would break
 >     `login-sso` behind a port forward (e.g. Docker). Hardening needs a separate
 >     bind option, which is a decision of its own.
@@ -61,10 +61,10 @@ The CLI switched to `getFolder{Files,Folders}ByUuidWithCursor` in `6a54770` / `b
   - `GET /folders/v2/content/{uuid}/files`
   - `GET /folders/v2/content/{uuid}/folders`
 - **Query:**
-  - `limit` (50–1000; og uses 1000), `order=ASC` and `cursor`.
+  - `limit` (50–1000; upstream uses 1000), `order=ASC` and `cursor`.
   - Opt-ins: `withThumbnails`, `withFavorites`, `withSharings`.
 - **Response:**
-  - `{ files | folders, nextCursor }`. Loop until `nextCursor` is null (og `PaginationUtils.fetchAllPages`).
+  - `{ files | folders, nextCursor }`. Loop until `nextCursor` is null (upstream `PaginationUtils.fetchAllPages`).
   - It holds only EXISTS items, sorted by plainName. There is no `sort` param.
 - **Core changes:**
   - Rewrite `get_folder_subfolders` / `get_folder_subfiles` (`api.rs:~1352-1397`) for the personal drive.
@@ -79,7 +79,7 @@ The CLI switched to `getFolder{Files,Folders}ByUuidWithCursor` in `6a54770` / `b
   - cli: `drive_ops.rs`, `paths.rs`, `sync.rs`, `serve/tree.rs`, `thumbnail_ops.rs`
 
 ### 2. Trash listing → `/files/sync` + `/folders/sync` (core)
-og `trash.service.ts` dropped `/storage/trash/paginated?offset=` for the sync endpoints.
+Upstream `trash.service.ts` dropped `/storage/trash/paginated?offset=` for the sync endpoints.
 
 - **Query:**
   - First page: `updatedAt=1970-01-01T00:00:00.000Z&status=TRASHED&limit=1000`.
@@ -89,12 +89,12 @@ og `trash.service.ts` dropped `/storage/trash/paginated?offset=` for the sync en
 - **Also:** these endpoints are the basis for a cheap **delta sync** (P2).
 
 ### 3. Handle "client version unsupported" (core + cli)
-The new backend gate (og `fdfe9f9`, `185d4ca`) returns an error body with
-`errorCode: "CLIENT_VERSION_UNSUPPORTED"` and an optional `recommendedVersion`. og:
+The new backend gate (upstream `fdfe9f9`, `185d4ca`) returns an error body with
+`errorCode: "CLIENT_VERSION_UNSUPPORTED"` and an optional `recommendedVersion`. Upstream:
 
 - **Prerun hook:** calls `GET {DRIVE_NEW_API_URL}/clients/compatibility` with basic headers,
   times out after 2 s and caches the answer for 6 h. The status is one of
-  `up_to_date | update_recommended | deprecated | unsupported`. og's response:
+  `up_to_date | update_recommended | deprecated | unsupported`. Upstream's response:
   - `unsupported`: blocks every command except logout, logs, webdav-config and help.
   - `deprecated`: warns, including the `sunsetAt` date.
   - `update_recommended`: warns at most once an hour.
@@ -123,22 +123,22 @@ The new backend gate (og `fdfe9f9`, `185d4ca`) returns an error body with
 ## P1: behaviour parity in commands
 
 ### 4. Workspaces removed upstream (decision)
-og `25e1541` (v1.6.9) removed the `workspaces-list/use/unset` commands, workspace
+Upstream `25e1541` (v1.6.9) removed the `workspaces-list/use/unset` commands, workspace
 credential refresh, workspace routing in folder/trash/upload, `?workspaceid=` in links and
 docker `INXT_WORKSPACE_ID`. The server API still exists, but the SDK is deprecating
 `/workspaces/{id}/files|folders` and gives them no cursor replacement.
 
 Options:
-- (a) **Keep** as a beyond-og feature, on the old offset endpoints for workspace context.
-  Document that it's no longer an og parity feature and may break.
+- (a) **Keep** as a beyond-upstream feature, on the old offset endpoints for workspace context.
+  Document that it's no longer an upstream parity feature and may break.
 - (b) **Deprecate** it: warn on `workspaces use` and `IXR_WORKSPACE_ID` now, remove later.
-- (c) **Remove** it now to mirror og (cli `workspaces.rs`, core `api.rs` workspace branches,
+- (c) **Remove** it now to mirror upstream (cli `workspaces.rs`, core `api.rs` workspace branches,
   `x-internxt-workspace` header).
 
 Recommendation: (a) now, revisit if the workspace offset endpoints start failing.
 
 ### 5. `upload-file --overwrite` / `-o` (cli + core)
-If a same-named file exists in the destination, og replaces it in place instead of creating a
+If a same-named file exists in the destination, upstream replaces it in place instead of creating a
 duplicate:
 1. Looks it up via `checkDuplicatedFiles`, which is `POST /folders/content/{uuid}/files/existence`.
    Core already has this at `api.rs:558`.
@@ -148,12 +148,12 @@ duplicate:
    `upload-folder`.
 
 ### 6. Download from the file's own bucket (cli)
-og now passes `driveFile.bucket` to `downloadToStream` (download-file, WebDAV GET) instead of
+Upstream now passes `driveFile.bucket` to `downloadToStream` (download-file, WebDAV GET) instead of
 the user's bucket. Check ixr's download paths, including serve backends, and use
 `DriveFileData.bucket` when it's present.
 
 ### 7. Folder metadata: drop `deleted`/`removed` (core)
-og `2cfd4b0` ("removing reliance on to-be-deprecated deleted/removed fields"):
+Upstream `2cfd4b0` ("removing reliance on to-be-deprecated deleted/removed fields"):
 - Status comes from `status` only.
 - Names come from `plainName` only, with no fallback to the encrypted `name`.
 - Times come from `creationTime`/`modificationTime`, not `creation_time`.
@@ -162,18 +162,18 @@ Make `is_live()` in core (`models.rs:~346`) prefer `status`, and keep the boolea
 fallback.
 
 ### 8. UUID validation (cli)
-og now accepts any valid UUID version (`uuid.validate`), not only v4. Any v4-only check in
+Upstream now accepts any valid UUID version (`uuid.validate`), not only v4. Any v4-only check in
 ixr should be relaxed.
 
 ### 9. SSO `--host` removed upstream (cli, small)
-og dropped `login --host` / `INXT_LOGIN_SERVER_HOST`, so the redirect is always
+Upstream dropped `login --host` / `INXT_LOGIN_SERVER_HOST`, so the redirect is always
 `http://127.0.0.1:{port}/callback`. ixr still has `--host` and binds `0.0.0.0` (`sso.rs:49`).
-- Keep `--host` as beyond-og, but bind `127.0.0.1` unless `--host` is given. Binding all
+- Keep `--host` as beyond upstream, but bind `127.0.0.1` unless `--host` is given. Binding all
   interfaces by default exposes the callback, which carries credentials, to the LAN.
 
-## P1: WebDAV (`serve webdav`) parity fixes from og
+## P1: WebDAV (`serve webdav`) parity fixes from upstream
 
-| og change | ixr status | todo |
+| upstream change | ixr status | todo |
 |---|---|---|
 | PROPPATCH returns 207 Multi-Status with each prop `403 Forbidden` (`5c75adb`) | returns 501 (`webdav/mod.rs:311`) | implement the 207 response. macOS Finder and Windows send PROPPATCH after PUT |
 | OPTIONS `Allow` lists PROPPATCH | no | add once implemented |
@@ -199,9 +199,9 @@ og dropped `login --host` / `INXT_LOGIN_SERVER_HOST`, so the redirect is always
   - legacy top-level `privateKey` fallback (`auth.rs:149`)
   - `Thumbnail.file_id` (`models.rs:292`)
   - lib-rename doc comment (`auth.rs:157`)
-- **Path-lookup encoding:** og now URL-encodes `?path=` for `/files/meta` and `/folders/meta`
+- **Path-lookup encoding:** upstream now URL-encodes `?path=` for `/files/meta` and `/folders/meta`
   through URLSearchParams. Double-check core's encoding there.
-- **Update notice:** og added `plugin-warn-if-update-available`. ixr has `self_update_cmd.rs`
+- **Update notice:** upstream added `plugin-warn-if-update-available`. ixr has `self_update_cmd.rs`
   and could add a cached "new version available" stderr notice.
 - **Watch list (no change now):**
   - public share endpoints moved the code/password into the `x-share-code` and
@@ -210,9 +210,9 @@ og dropped `login --host` / `INXT_LOGIN_SERVER_HOST`, so the redirect is always
 
 ## Housekeeping (when done)
 
-- Bump the pins in `TODO.md` and `scripts/fetch-og-sources.sh` to cli v1.6.13, sdk 1.29.4,
+- Bump the pins in `TODO.md` and `scripts/fetch-upstream-sources.sh` to cli v1.6.13, sdk 1.29.4,
   inxt-js 3.3.6 and lib 1.5.2.
-- Update CLAUDE.md: the `IXR_WORKSPACE_ID` note no longer "mirrors og's docker
+- Update CLAUDE.md: the `IXR_WORKSPACE_ID` note no longer "mirrors upstream's docker
   `INXT_WORKSPACE_ID`".
 - Core release, then bump `internxt-core` in `Cargo.toml`.
 

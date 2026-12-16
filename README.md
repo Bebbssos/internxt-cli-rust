@@ -1292,7 +1292,7 @@ instead of the active one, without persisting any change to `accounts switch`'s
 active pointer. If that account isn't logged in yet, also set `IXR_PASSWORD`
 (and `IXR_TWOFACTORCODE`/`IXR_OTPTOKEN` if it has 2FA) and the command
 transparently logs it in first and stores it (still without making it active)
-— the built-in equivalent of `og/cli/docker/entrypoint.sh`'s shell-level
+— the built-in equivalent of `upstream/cli/docker/entrypoint.sh`'s shell-level
 auto-login, useful for containers/CI that always want to act as one specific
 account:
 

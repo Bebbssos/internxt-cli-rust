@@ -1,5 +1,5 @@
 //! Lightweight drive commands: logout, whoami, list, folder/file ops, trash.
-//! Mirrors og/cli command + drive service behaviour against DRIVE_NEW_API_URL.
+//! Mirrors upstream/cli command + drive service behaviour against DRIVE_NEW_API_URL.
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Local};
@@ -150,7 +150,7 @@ pub async fn whoami() -> Result<()> {
             Ok(())
         }
         Err(_) => {
-            // Session is expired or otherwise invalid: clear it, matching og's
+            // Session is expired or otherwise invalid: clear it, matching upstream's
             // whoami behaviour of logging the user out on a dead session, then
             // report failure (non-zero exit) via the same generic error path.
             let _ = auth::remove_account(&email);
@@ -161,7 +161,7 @@ pub async fn whoami() -> Result<()> {
     }
 }
 
-/// og `UsageService.INFINITE_LIMIT` — space limits at/above this mean "unlimited".
+/// upstream `UsageService.INFINITE_LIMIT` — space limits at/above this mean "unlimited".
 const INFINITE_LIMIT: u64 = 99 * 1024 * 1024 * 1024 * 1024;
 
 /// Derive a plan name from the payments tier `label` and subscription `type`,
@@ -193,7 +193,7 @@ fn cap_first(s: &str) -> String {
 }
 
 /// Account overview: plan, used space (drive/backups), space limit, per-file
-/// upload cap. Not an og command — assembled from the same endpoints og's
+/// upload cap. Not an upstream command — assembled from the same endpoints upstream's
 /// UsageService uses, plus a best-effort payments tier lookup for the plan name.
 pub async fn usage() -> Result<()> {
     let creds = auth::get_auth_details().await?;

@@ -1,7 +1,7 @@
 //! PROPPATCH support. There is no custom property store behind the Drive, so
 //! every requested change is refused, but per RFC 4918 §9.2 that refusal is a
 //! 207 Multi-Status listing each property with `403 Forbidden`, not a flat
-//! error (og `PROPPATCH.handler.ts`, cli 1.6.9). Clients such as Windows
+//! error (upstream `PROPPATCH.handler.ts`, cli 1.6.9). Clients such as Windows
 //! Explorer and WinSCP send PROPPATCH right after a PUT to set timestamps; a
 //! 501 made some of them report the whole upload as failed.
 //!
@@ -31,7 +31,7 @@ pub struct PropName {
 
 /// Every property a PROPPATCH body asks to set or remove, in document order,
 /// without duplicates. A body that isn't usable XML yields no properties
-/// (og logs and answers with an empty propstat).
+/// (upstream logs and answers with an empty propstat).
 pub fn requested_properties(body: &str) -> Vec<PropName> {
     let mut out: Vec<PropName> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();

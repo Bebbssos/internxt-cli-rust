@@ -1,4 +1,4 @@
-//! Workspace commands: list, use, unset. Mirrors og/cli workspaces-* commands
+//! Workspace commands: list, use, unset. Mirrors upstream/cli workspaces-* commands
 //! and workspace.service. Decrypts each workspace mnemonic with the user's
 //! ecc/kyber private keys (see [`internxt_core::crypto::decrypt_workspace_key`]).
 

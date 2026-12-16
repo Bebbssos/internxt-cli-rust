@@ -103,7 +103,7 @@ pub async fn upload_file(
     limit.check(size)?;
 
     let (stem, file_type) = derive_name_parts(name, path)?;
-    // Looked up before the network upload, like og, so a lookup failure costs nothing.
+    // Looked up before the network upload, like upstream, so a lookup failure costs nothing.
     let existing = find_overwrite_target(&creds, &folder_uuid, &stem, &file_type, overwrite).await?;
 
     let mut file_id = String::new();
@@ -148,7 +148,7 @@ pub async fn upload_file(
 }
 
 /// With `--overwrite`, the live file named `stem.file_type` already in
-/// `folder_uuid`, if any (og `DriveFileService.findExistentFile`, via
+/// `folder_uuid`, if any (upstream `DriveFileService.findExistentFile`, via
 /// `POST /folders/content/{uuid}/files/existence`). `None` without the flag.
 async fn find_overwrite_target(
     creds: &internxt_core::models::Credentials,
@@ -173,7 +173,7 @@ async fn find_overwrite_target(
 
 /// Best-effort thumbnail: generate + upload a preview for thumbnailable images.
 /// Failures are logged and swallowed — a thumbnail must never fail the upload
-/// (mirrors og's `tryUploadThumbnail`).
+/// (mirrors upstream's `tryUploadThumbnail`).
 async fn try_upload_thumbnail(
     creds: &internxt_core::models::Credentials,
     file_uuid: &str,
@@ -293,7 +293,7 @@ async fn upload_from_stdin(
 }
 
 /// Create the drive file entry, or with `replace` point that existing entry at
-/// the new content (`PUT /files/{uuid}`, og `replaceFile`; an empty replacement
+/// the new content (`PUT /files/{uuid}`, upstream `replaceFile`; an empty replacement
 /// is trashed and recreated, since an entry can't hold an empty fileId). Shared
 /// by both upload paths; the caller handles any thumbnail and emits the
 /// success line.
@@ -861,7 +861,7 @@ pub async fn upload_folder(
             }
         }
     }
-    // Mitigates upstream PB-1446 (folder not immediately consistent after creation).
+    // Mitigates Internxt backend issue PB-1446 (folder not immediately consistent after creation).
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
     // 2. Upload files with bounded concurrency.
@@ -873,7 +873,7 @@ pub async fn upload_folder(
     let mut handles = Vec::new();
     let total_files = files.len();
     // First version refusal from any file upload: stops scheduling more and is
-    // returned instead of the per-file summary (og aborts the batch too).
+    // returned instead of the per-file summary (upstream aborts the batch too).
     let refused: Arc<std::sync::Mutex<Option<anyhow::Error>>> = Arc::new(std::sync::Mutex::new(None));
     // Every spawned upload, so the first refusal can cancel the ones in flight
     // instead of letting each finish a network upload whose Drive entry would

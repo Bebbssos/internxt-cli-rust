@@ -1,6 +1,6 @@
 //! WebDAV server mode. Serves an Internxt Drive (or active workspace) over
 //! WebDAV so it can be mounted by any WebDAV client. Mirrors the observable
-//! behaviour of og/cli's `webdav` server (handlers, status codes, XML shape),
+//! behaviour of upstream/cli's `webdav` server (handlers, status codes, XML shape),
 //! but runs in the foreground as a normal command instead of as a pm2 service.
 //!
 //! Plain HTTP by default. HTTPS (self-signed or custom cert) is available when
@@ -112,8 +112,8 @@ pub struct AppError {
     headers: Vec<(&'static str, String)>,
 }
 
-/// `Retry-After` sent with a 503 for a transient upstream failure (og
-/// `DEFAULT_RETRY_AFTER_SECONDS`).
+/// `Retry-After` sent with a 503 for a transient upstream failure (the official
+/// CLI's `DEFAULT_RETRY_AFTER_SECONDS`).
 const RETRY_AFTER_SECONDS: u32 = 5;
 
 impl AppError {
@@ -144,8 +144,8 @@ impl AppError {
     }
 }
 
-/// Map an internal error to the status a WebDAV client should see (og
-/// `ErrorUtils.toWebDavStatus`):
+/// Map an internal error to the status a WebDAV client should see (the official
+/// CLI's `ErrorUtils.toWebDavStatus`):
 ///
 /// * Internxt refused this client version -> 403 with an explanation.
 /// * An upstream 408/425/429/5xx, or an upstream error without a body (proxy,
@@ -502,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn upstream_errors_map_like_og() {
+    fn upstream_errors_map_like_official_cli() {
         assert_eq!(mapped(api_err(500, r#"{"message":"boom"}"#)), (503, Some("5".into())));
         assert_eq!(mapped(api_err(429, r#"{"message":"slow down"}"#)), (503, Some("5".into())));
         assert_eq!(mapped(api_err(404, "")), (503, Some("5".into())));

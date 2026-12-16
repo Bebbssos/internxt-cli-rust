@@ -1,5 +1,5 @@
 target
-og
+upstream
 .git
 *.inxtcli
 .internxt-cli/
