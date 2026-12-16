@@ -112,13 +112,13 @@ pub async fn upload_file(
         let net = crate::net_client::network_api(creds.net_user(), creds.net_pass());
         crate::output::status("Preparing network...");
         let pb = crate::output::progress_bar(size, "Uploading");
-        file_id = upload_file_to_network(
-            &net,
-            creds.bucket(),
-            creds.mnemonic(),
-            path,
-            size,
-            Some(crate::output::bar_sink(&pb)),
+        let sink = crate::output::CountingSink::new(&pb);
+        file_id = crate::retry::retry_transient(
+            || upload_file_to_network(&net, creds.bucket(), creds.mnemonic(), path, size, Some(sink.attempt())),
+            |n, e| {
+                sink.rewind();
+                pb.println(format!("Upload failed, retrying (attempt {}): {e:#}", n + 1));
+            },
         )
         .await?;
         pb.finish_and_clear();
@@ -696,7 +696,74 @@ fn scan_dir(
     0
 }
 
+/// `create_file_entry`, retrying transient failures. A gateway error can hide
+/// a create that did go through, in which case the retry answers 409 "already
+/// exists". That 409 only counts as success when the folder really holds an
+/// entry for the network file just uploaded (same `fileId`) — the name may
+/// just as well belong to a file that was there before (`upload folder`
+/// merges into existing folders), which stays a failure.
+#[allow(clippy::too_many_arguments)]
+async fn create_entry_retrying(
+    api: &DriveApi,
+    token: &str,
+    plain: &str,
+    file_type: &str,
+    size: u64,
+    parent_uuid: &str,
+    file_id: &str,
+    bucket: &str,
+    creation: &str,
+    modification: &str,
+    mut on_retry: impl FnMut(usize, &anyhow::Error),
+) -> Result<internxt_core::models::DriveFileData> {
+    let retried = std::sync::atomic::AtomicBool::new(false);
+    let res = crate::retry::retry_transient(
+        || async {
+            match api
+                .create_file_entry(
+                    token, plain, file_type, size, parent_uuid, file_id, bucket, creation, modification,
+                )
+                .await
+            {
+                Ok(d) => Ok(d),
+                Err(e)
+                    if retried.load(Ordering::SeqCst)
+                        && !file_id.is_empty()
+                        && internxt_core::api::api_status(&e) == Some(409) =>
+                {
+                    match find_entry_by_file_id(api, token, parent_uuid, file_id).await {
+                        Some(d) => Ok(d),
+                        None => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        },
+        |n, e| {
+            retried.store(true, Ordering::SeqCst);
+            on_retry(n, e);
+        },
+    )
+    .await?;
+    Ok(res)
+}
+
+/// The entry in `parent_uuid` whose network file is `file_id`, if any.
+async fn find_entry_by_file_id(
+    api: &DriveApi,
+    token: &str,
+    parent_uuid: &str,
+    file_id: &str,
+) -> Option<internxt_core::models::DriveFileData> {
+    let files = api.list_folder_subfiles(token, parent_uuid).await.ok()?;
+    files
+        .into_iter()
+        .find(|f| f.get("fileId").and_then(|v| v.as_str()) == Some(file_id))
+        .and_then(|f| serde_json::from_value(f).ok())
+}
+
 /// Network-upload + create-entry for a single scanned file.
+#[allow(clippy::too_many_arguments)]
 async fn upload_one_file(
     net: &NetworkApi,
     api: &DriveApi,
@@ -720,32 +787,33 @@ async fn upload_one_file(
 
     let mut file_id = String::new();
     if size > 0 {
-        file_id = upload_file_to_network(
-            net,
-            bucket,
-            mnemonic,
-            &file.abs,
-            size,
-            Some(crate::output::bar_sink(pb)),
+        let sink = crate::output::CountingSink::new(pb);
+        file_id = crate::retry::retry_transient(
+            || upload_file_to_network(net, bucket, mnemonic, &file.abs, size, Some(sink.attempt())),
+            |n, e| {
+                sink.rewind();
+                pb.println(format!("Retrying upload of {} (attempt {}): {e:#}", file.name, n + 1));
+            },
         )
         .await?;
     }
 
     let creation = to_rfc3339(meta.created().unwrap_or_else(|_| SystemTime::now()));
     let modification = to_rfc3339(meta.modified().unwrap_or_else(|_| SystemTime::now()));
-    let drive_file = api
-        .create_file_entry(
-            token,
-            &file.name,
-            &file_type,
-            size,
-            parent_uuid,
-            &file_id,
-            bucket,
-            &creation,
-            &modification,
-        )
-        .await?;
+    let drive_file = create_entry_retrying(
+        api,
+        token,
+        &file.name,
+        &file_type,
+        size,
+        parent_uuid,
+        &file_id,
+        bucket,
+        &creation,
+        &modification,
+        |n, e| pb.println(format!("Retrying {} (attempt {}): {e:#}", file.name, n + 1)),
+    )
+    .await?;
 
     // Best-effort thumbnail; never fails the folder upload (silent — the shared
     // progress bar owns the terminal here).

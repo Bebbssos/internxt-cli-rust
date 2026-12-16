@@ -2505,9 +2505,9 @@ dependencies = [
 
 [[package]]
 name = "internxt-core"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c6744f33b5967cadb93f5ce67c9638539b0025befdc1b74501198eea79c56d9"
+checksum = "19b6cbeb3730e82ad0ae92b7a45ad35aac2555d2c0577bd423c12817b058d05b"
 dependencies = [
  "aes 0.9.1",
  "aes-gcm 0.11.0",

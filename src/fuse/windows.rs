@@ -581,7 +581,7 @@ impl Inner {
                     .map(|f| f.uuid)
             }
         };
-        let result_uuid = match old_uuid {
+        let result_uuid = match old_uuid.clone() {
             Some(uuid) => api
                 .replace_file_or_recreate(
                     token, &uuid, &file_id, size, &plain, &ftype, &parent_uuid, &ws.bucket, &now,
@@ -604,13 +604,21 @@ impl Inner {
         )
         .await;
 
+        if let Some(old) = &old_uuid
+            && *old != result_uuid
+        {
+            self.cache.record_gone(old);
+        }
+        self.cache.record_file(
+            &parent_uuid,
+            tree::FileItem::written(&result_uuid, &plain, &ftype, size, &file_id, &ws.bucket, &now),
+        );
         {
             let mut st = ctx.state.lock().unwrap();
             st.uuid = result_uuid;
             st.size = size;
             st.updated_at = now;
         }
-        self.cache.invalidate(&parent_uuid);
         Ok(())
     }
 }
@@ -695,12 +703,9 @@ impl FileSystemInterface for InxtWinFs {
                     .create_folder(&creds.token, &name, &parent.uuid)
                     .await
                     .map_err(|e| err_status(&e))?;
-                self.inner.cache.invalidate(&parent.uuid);
-                let uuid = created
-                    .get("uuid")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_string();
+                let folder = tree::created_folder(&created, &name);
+                self.inner.cache.record_folder(&parent.uuid, folder.clone());
+                let uuid = folder.uuid;
                 let updated_at = now_rfc3339();
                 let ctx = Arc::new(WinCtx {
                     is_dir: true,
@@ -852,6 +857,7 @@ impl FileSystemInterface for InxtWinFs {
                 };
                 match res {
                     Ok(_) => {
+                        self.inner.cache.record_gone(&uuid);
                         self.inner.cache.invalidate(&parent_uuid);
                         if file_context.is_dir {
                             self.inner.cache.invalidate(&uuid);
@@ -1080,6 +1086,11 @@ impl FileSystemInterface for InxtWinFs {
                 } else {
                     api.move_file(&creds.token, &uuid, &dst_parent.uuid).await.map_err(|e| err_status(&e))?;
                 }
+                // The item is in the new folder now even if the rename below
+                // fails: don't let an older record keep showing it in the old one.
+                self.inner.cache.forget(&uuid);
+                self.inner.cache.invalidate(&old_parent_uuid);
+                self.inner.cache.invalidate(&dst_parent.uuid);
             }
             let cur_name = {
                 let st = file_context.state.lock().unwrap();
@@ -1100,7 +1111,37 @@ impl FileSystemInterface for InxtWinFs {
                 }
             }
             self.inner.cache.invalidate(&old_parent_uuid);
-            self.inner.cache.invalidate(&dst_parent.uuid);
+            // Record the item under its new name/folder (listings lag). A file
+            // record needs its network fileId, which only Drive knows here.
+            let item = if file_context.is_dir {
+                let st = file_context.state.lock().unwrap();
+                Some(tree::DriveItem::Folder(tree::FolderItem {
+                    uuid: uuid.clone(),
+                    plain_name: st.plain_name.clone(),
+                    updated_at: st.updated_at.clone(),
+                }))
+            } else {
+                api.get_file_meta(&creds.token, &uuid).await.ok().map(|m| {
+                    tree::DriveItem::File(tree::FileItem::written(
+                        &uuid,
+                        m.plain_name.as_deref().unwrap_or_default(),
+                        m.file_type.as_deref().unwrap_or_default(),
+                        m.size.0,
+                        m.file_id.as_deref().unwrap_or_default(),
+                        &m.bucket,
+                        m.updated_at.as_deref().unwrap_or_default(),
+                    ))
+                })
+            };
+            match item {
+                Some(item) => self.inner.cache.record_renamed(&dst_parent.uuid, &item, &dst_name),
+                // No fileId to record it with: at least drop any older record
+                // of this uuid, so the (lagging) listing isn't overridden.
+                None => {
+                    self.inner.cache.forget(&uuid);
+                    self.inner.cache.invalidate(&dst_parent.uuid);
+                }
+            }
             {
                 let mut st = file_context.state.lock().unwrap();
                 let (plain, ftype) = split_name(&dst_name);
