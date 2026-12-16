@@ -425,12 +425,12 @@ impl WriteState {
             .map_err(to_status)?
         };
         let now = now_rfc3339();
-        let old = self.existing_uuid.lock().unwrap().take();
-        let file_uuid = match old {
+        let old = self.existing_uuid.lock().unwrap().clone();
+        let created = match &old {
             Some(old_uuid) => api
                 .replace_file_or_recreate(
                     token,
-                    &old_uuid,
+                    old_uuid,
                     &file_id,
                     size,
                     &self.plain,
@@ -441,8 +441,7 @@ impl WriteState {
                     &now,
                 )
                 .await
-                .map_err(to_status)?
-                .uuid,
+                .map_err(to_status)?,
             None => api
                 .create_file_entry(
                     token,
@@ -456,9 +455,9 @@ impl WriteState {
                     &now,
                 )
                 .await
-                .map_err(to_status)?
-                .uuid,
+                .map_err(to_status)?,
         };
+        let file_uuid = created.uuid.clone();
 
         crate::serve::thumbnail::upload_thumbnail_best_effort(
             &net, &api, token, &self.bucket, &self.mnemonic, &file_uuid, &self.ftype,
@@ -466,8 +465,16 @@ impl WriteState {
         )
         .await;
         // New/updated file must show up immediately for this process's own
-        // subsequent listing/lookup, same as folder mutations already do.
-        self.inner.cache.invalidate(&self.parent_uuid);
+        // subsequent listing/lookup — recorded, since the listing lags.
+        if let Some(old_uuid) = &old
+            && *old_uuid != file_uuid
+        {
+            self.inner.cache.record_gone(old_uuid);
+        }
+        self.inner.cache.record_file(
+            &self.parent_uuid,
+            tree::FileItem::written(&created.uuid, &self.plain, &self.ftype, size, &file_id, &self.bucket, &now),
+        );
         Ok(())
     }
 }
@@ -573,6 +580,26 @@ impl SshHandler for SshSession {
 
     async fn channel_eof(&mut self, channel: ChannelId, session: &mut Session) -> AnyResult<()> {
         session.close(channel)?;
+        Ok(())
+    }
+
+    /// No remote commands: this is an SFTP-only server. Refuse explicitly —
+    /// russh's default leaves the request unanswered, and a client that
+    /// probes with `exec` (rclone detects the remote shell that way unless
+    /// `shell_type` is set) then waits on it forever.
+    async fn exec_request(
+        &mut self,
+        channel_id: ChannelId,
+        _data: &[u8],
+        session: &mut Session,
+    ) -> AnyResult<()> {
+        session.channel_failure(channel_id)?;
+        Ok(())
+    }
+
+    /// No interactive shell either; same reason as `exec_request`.
+    async fn shell_request(&mut self, channel_id: ChannelId, session: &mut Session) -> AnyResult<()> {
+        session.channel_failure(channel_id)?;
         Ok(())
     }
 
@@ -1017,10 +1044,11 @@ impl russh_sftp::server::Handler for SftpSession {
         if existing.is_some() {
             return Err(StatusCode::Failure);
         }
-        api.create_folder(&creds.token, name, &parent.uuid)
+        let created = api
+            .create_folder(&creds.token, name, &parent.uuid)
             .await
             .map_err(to_status)?;
-        self.inner.cache.invalidate(&parent.uuid);
+        self.inner.cache.record_folder(&parent.uuid, tree::created_folder(&created, name));
         Ok(ok_status(id))
     }
 
@@ -1050,6 +1078,7 @@ impl russh_sftp::server::Handler for SftpSession {
                 .await
                 .map_err(to_status)?;
         }
+        self.inner.cache.record_gone(&f.uuid);
         self.inner.cache.invalidate(&parent.uuid);
         self.inner.cache.invalidate(&f.uuid);
         Ok(ok_status(id))
@@ -1081,6 +1110,7 @@ impl russh_sftp::server::Handler for SftpSession {
                 .await
                 .map_err(to_status)?;
         }
+        self.inner.cache.record_gone(&f.uuid);
         self.inner.cache.invalidate(&parent.uuid);
         Ok(ok_status(id))
     }
@@ -1114,18 +1144,20 @@ impl russh_sftp::server::Handler for SftpSession {
         let src_file = tree::find_file(&api, &creds.token, &src_parent.uuid, &src_name, &self.inner.cache)
             .await
             .map_err(to_status)?;
-        let (uuid, is_folder, cur_name) = if let Some(f) = src_file {
-            let cur = f.display_name();
-            (f.uuid, false, cur)
+        let src_item = if let Some(f) = src_file {
+            tree::DriveItem::File(f)
         } else {
             match tree::find_folder(&api, &creds.token, &src_parent.uuid, &src_name, &self.inner.cache)
                 .await
                 .map_err(to_status)?
             {
-                Some(f) => (f.uuid, true, f.plain_name),
+                Some(f) => tree::DriveItem::Folder(f),
                 None => return Err(StatusCode::NoSuchFile),
             }
         };
+        let uuid = src_item.uuid().to_string();
+        let is_folder = src_item.is_folder();
+        let cur_name = src_item.name();
 
         // Reject if the destination name already exists.
         let dst_file_clash =
@@ -1153,6 +1185,9 @@ impl russh_sftp::server::Handler for SftpSession {
                     .await
                     .map_err(to_status)?;
             }
+            // Recorded now, so a failing rename below can't leave an older
+            // record showing the item in its old folder.
+            self.inner.cache.record_renamed(&dst_parent.uuid, &src_item, &cur_name);
         }
         if cur_name != dst_name {
             if is_folder {
@@ -1167,7 +1202,7 @@ impl russh_sftp::server::Handler for SftpSession {
             }
         }
         self.inner.cache.invalidate(&src_parent.uuid);
-        self.inner.cache.invalidate(&dst_parent.uuid);
+        self.inner.cache.record_renamed(&dst_parent.uuid, &src_item, &dst_name);
         Ok(ok_status(id))
     }
 }

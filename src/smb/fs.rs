@@ -425,12 +425,12 @@ impl WriteState {
         // fileId+size) — createFileEntry would 409 on the duplicate name. The
         // zero-byte case can't be replaced in place (the API 500s on an empty
         // fileId), so core recreates the entry there and hands back a new uuid.
-        let old = self.existing_uuid.lock().unwrap().take();
-        let file_uuid = match old {
+        let old = self.existing_uuid.lock().unwrap().clone();
+        let created = match &old {
             Some(old_uuid) => api
                 .replace_file_or_recreate(
                     token,
-                    &old_uuid,
+                    old_uuid,
                     &file_id,
                     size,
                     &self.plain,
@@ -441,8 +441,7 @@ impl WriteState {
                     &now,
                 )
                 .await
-                .map_err(to_smb)?
-                .uuid,
+                .map_err(to_smb)?,
             None => api
                 .create_file_entry(
                     token,
@@ -456,9 +455,9 @@ impl WriteState {
                     &now,
                 )
                 .await
-                .map_err(to_smb)?
-                .uuid,
+                .map_err(to_smb)?,
         };
+        let file_uuid = created.uuid.clone();
 
         crate::serve::thumbnail::upload_thumbnail_best_effort(
             &net, &api, token, &self.bucket, &self.mnemonic, &file_uuid, &self.ftype,
@@ -466,8 +465,16 @@ impl WriteState {
         )
         .await;
         // New/updated file must show up immediately for this process's own
-        // subsequent list_dir/open, same as folder mutations already do.
-        self.inner.cache.invalidate(&self.parent_uuid);
+        // subsequent list_dir/open — recorded, since the listing lags.
+        if let Some(old_uuid) = &old
+            && *old_uuid != file_uuid
+        {
+            self.inner.cache.record_gone(old_uuid);
+        }
+        self.inner.cache.record_file(
+            &self.parent_uuid,
+            tree::FileItem::written(&created.uuid, &self.plain, &self.ftype, size, &file_id, &self.bucket, &now),
+        );
         Ok(())
     }
 }
@@ -877,13 +884,9 @@ impl ShareBackend for DriveBackend {
                     .create_folder(&creds.token, &name, &parent.uuid)
                     .await
                     .map_err(to_smb)?;
-                self.inner.cache.invalidate(&parent.uuid);
-                let uuid = created
-                    .get("uuid")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                return Ok(self.dir_handle(uuid, name, now_rfc3339()));
+                let folder = tree::created_folder(&created, &name);
+                self.inner.cache.record_folder(&parent.uuid, folder.clone());
+                return Ok(self.dir_handle(folder.uuid, name, now_rfc3339()));
             }
             return Err(SmbError::NotFound);
         }
@@ -991,6 +994,7 @@ impl ShareBackend for DriveBackend {
                     .await
                     .map_err(to_smb)?;
             }
+            self.inner.cache.record_gone(&f.uuid);
             self.inner.cache.invalidate(&parent.uuid);
             return Ok(());
         }
@@ -1005,6 +1009,7 @@ impl ShareBackend for DriveBackend {
                     .await
                     .map_err(to_smb)?;
             }
+            self.inner.cache.record_gone(&f.uuid);
             self.inner.cache.invalidate(&parent.uuid);
             self.inner.cache.invalidate(&f.uuid);
             return Ok(());
@@ -1061,18 +1066,20 @@ impl ShareBackend for DriveBackend {
         let src_file = tree::find_file(&api, &creds.token, &src_parent.uuid, &src_name, &self.inner.cache)
             .await
             .map_err(to_smb)?;
-        let (uuid, is_folder, cur_name) = if let Some(f) = src_file {
-            let cur = f.display_name();
-            (f.uuid, false, cur)
+        let src_item = if let Some(f) = src_file {
+            tree::DriveItem::File(f)
         } else {
             match tree::find_folder(&api, &creds.token, &src_parent.uuid, &src_name, &self.inner.cache)
                 .await
                 .map_err(to_smb)?
             {
-                Some(f) => (f.uuid, true, f.plain_name),
+                Some(f) => tree::DriveItem::Folder(f),
                 None => return Err(SmbError::NotFound),
             }
         };
+        let uuid = src_item.uuid().to_string();
+        let is_folder = src_item.is_folder();
+        let cur_name = src_item.name();
 
         // Reject if the destination name already exists in the target folder.
         let dst_file_clash =
@@ -1098,6 +1105,9 @@ impl ShareBackend for DriveBackend {
             } else {
                 api.move_file(&creds.token, &uuid, &dst_parent.uuid).await.map_err(to_smb)?;
             }
+            // Recorded now, so a failing rename below can't leave an older
+            // record showing the item in its old folder.
+            self.inner.cache.record_renamed(&dst_parent.uuid, &src_item, &cur_name);
         }
         // Rename when the final name differs.
         if cur_name != dst_name {
@@ -1109,7 +1119,7 @@ impl ShareBackend for DriveBackend {
             }
         }
         self.inner.cache.invalidate(&src_parent.uuid);
-        self.inner.cache.invalidate(&dst_parent.uuid);
+        self.inner.cache.record_renamed(&dst_parent.uuid, &src_item, &dst_name);
         Ok(())
     }
 

@@ -19,7 +19,7 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use super::resource::{self, DriveItem, FolderItem, Resource};
 use super::xml;
 use super::{log, now_rfc3339, status_response, AppError, Ctx};
-use crate::serve::tree;
+use crate::serve::tree::{self, FileItem};
 use internxt_core::api::DriveApi;
 
 /// Split a filename into (stem, extension-without-dot).
@@ -505,13 +505,12 @@ pub async fn put(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     };
 
     let now = now_rfc3339();
-    let result_uuid = match &replace_uuid {
+    let result = match &replace_uuid {
         Some(old_uuid) => api
             .replace_file_or_recreate(
                 token, old_uuid, &file_id, size, &plain, &ftype, &parent.uuid, &bucket, &now, &now,
             )
-            .await?
-            .uuid,
+            .await?,
         None => {
             api.create_file_entry(
                 token,
@@ -525,9 +524,9 @@ pub async fn put(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
                 &now,
             )
             .await?
-            .uuid
         }
     };
+    let result_uuid = result.uuid.clone();
 
     if let Some(tmp) = &retained_tmp {
         crate::serve::thumbnail::upload_thumbnail_best_effort(
@@ -539,7 +538,15 @@ pub async fn put(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     // New/replaced file must show up immediately for this process's own
     // subsequent PROPFIND/GET, same as a folder create already invalidates
     // (see `get_or_create_child`).
-    ctx.cache.invalidate(&parent.uuid);
+    // The listing lags the write, so record the new entry rather than rely on
+    // a re-fetch (an emptied file is recreated under a new uuid).
+    if let Some(old) = &replace_uuid
+        && *old != result_uuid
+    {
+        ctx.cache.record_gone(old);
+    }
+    ctx.cache
+        .record_file(&parent.uuid, FileItem::written(&result.uuid, &plain, &ftype, size, &file_id, &bucket, &now));
 
     let status = if is_replacement {
         StatusCode::NO_CONTENT
@@ -653,6 +660,7 @@ pub async fn delete(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     })?;
 
     delete_or_trash(ctx, &api, token, &item).await?;
+    ctx.cache.record_gone(item.uuid());
     // The removed item's parent listing (folder or file) changed and its
     // uuid isn't known here, so clear the whole cache (deletes are far rarer
     // than reads).
@@ -793,8 +801,26 @@ pub async fn mv(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
             .await?;
     }
 
-    let moved = move_and_rename(&api, token, &item, &resource, &dest, &dest_parent.uuid).await;
+    let moved = move_and_rename(&api, token, &item, &resource, &dest, &dest_parent.uuid, &ctx.cache, existing_dest.is_some()).await;
     ctx.cache.clear();
+    if moved.is_ok() {
+        if let Some(d) = &existing_dest {
+            ctx.cache.record_gone(d.uuid());
+        }
+        match &item {
+            DriveItem::Folder(f) => ctx.cache.record_folder(
+                &dest_parent.uuid,
+                FolderItem { plain_name: dest.name.clone(), ..f.clone() },
+            ),
+            DriveItem::File(f) => {
+                let (plain, ftype) = split_name(&dest.name);
+                ctx.cache.record_file(
+                    &dest_parent.uuid,
+                    FileItem { plain_name: plain, file_type: ftype, ..f.clone() },
+                );
+            }
+        }
+    }
 
     match (moved, existing_dest) {
         (Ok(()), Some(d)) => {
@@ -839,6 +865,7 @@ pub async fn mv(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
 
 /// Move `item` (at `resource`) to `dest` under `dest_parent_uuid`: a rename
 /// within the same folder, otherwise a move plus a rename when the name changes.
+#[allow(clippy::too_many_arguments)]
 async fn move_and_rename(
     api: &DriveApi,
     token: &str,
@@ -846,24 +873,33 @@ async fn move_and_rename(
     resource: &Resource,
     dest: &Resource,
     dest_parent_uuid: &str,
+    cache: &crate::serve::cache::FolderCache,
+    name_freed: bool,
 ) -> Result<()> {
     if resource.parent_path == dest.parent_path {
-        return rename_to(api, token, item, &dest.name).await;
-    }
-    match item {
-        DriveItem::Folder(f) => {
-            api.move_folder(token, &f.uuid, dest_parent_uuid).await?;
-        }
-        DriveItem::File(f) => {
-            api.move_file(token, &f.uuid, dest_parent_uuid).await?;
-        }
+        return rename_to(api, token, item, &dest.name, name_freed).await;
     }
     let current_name = match item {
         DriveItem::Folder(f) => f.plain_name.clone(),
         DriveItem::File(f) => f.display_name(),
     };
+    // Only a move that keeps the name can collide with the just-trashed target.
+    let move_frees = name_freed && current_name == dest.name;
+    match item {
+        DriveItem::Folder(f) => {
+            tree::retry_while_name_held(move_frees, || api.move_folder(token, &f.uuid, dest_parent_uuid))
+                .await?;
+        }
+        DriveItem::File(f) => {
+            tree::retry_while_name_held(move_frees, || api.move_file(token, &f.uuid, dest_parent_uuid))
+                .await?;
+        }
+    }
+    // Recorded now, so a failing rename below can't leave an older record
+    // showing the item in its old folder.
+    cache.record_renamed(dest_parent_uuid, item, &current_name);
     if current_name != dest.name {
-        rename_to(api, token, item, &dest.name).await?;
+        rename_to(api, token, item, &dest.name, name_freed).await?;
     }
     Ok(())
 }
@@ -874,14 +910,16 @@ async fn rename_to(
     token: &str,
     item: &DriveItem,
     new_name: &str,
+    name_freed: bool,
 ) -> Result<()> {
     match item {
         DriveItem::Folder(f) => {
-            api.rename_folder(token, &f.uuid, new_name).await?;
+            tree::retry_while_name_held(name_freed, || api.rename_folder(token, &f.uuid, new_name)).await?;
         }
         DriveItem::File(f) => {
             let (plain, ftype) = split_name(new_name);
-            api.rename_file(token, &f.uuid, &plain, &ftype).await?;
+            tree::retry_while_name_held(name_freed, || api.rename_file(token, &f.uuid, &plain, &ftype))
+                .await?;
         }
     }
     Ok(())
@@ -1041,8 +1079,7 @@ async fn get_or_create_child(
 
         match api.create_folder(token, name, parent_uuid).await {
             Ok(v) => {
-                ctx.cache.invalidate(parent_uuid);
-                return Ok(FolderItem {
+                let item = FolderItem {
                     uuid: v
                         .get("uuid")
                         .and_then(|x| x.as_str())
@@ -1050,7 +1087,9 @@ async fn get_or_create_child(
                         .to_string(),
                     plain_name: name.to_string(),
                     updated_at: now_rfc3339(),
-                });
+                };
+                ctx.cache.record_folder(parent_uuid, item.clone());
+                return Ok(item);
             }
             // Lost the race (already exists) or a transient backend error: loop
             // back, re-list, and adopt the folder the winner created.

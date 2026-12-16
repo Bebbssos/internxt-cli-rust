@@ -100,6 +100,13 @@ fn string_to_fname(s: &str) -> filename3 {
     nfsstring(s.as_bytes().to_vec())
 }
 
+/// Whether timestamp `a` is strictly before `b` (RFC 3339, any offset/precision;
+/// an unparsable one counts as the epoch).
+fn is_earlier(a: &str, b: &str) -> bool {
+    let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).map(|d| d.timestamp_nanos_opt().unwrap_or(0)).unwrap_or(0);
+    t(a) < t(b)
+}
+
 /// RFC3339 → `nfstime3`. Falls back to the epoch on parse failure.
 fn rfc3339_to_nfstime(s: &str) -> nfstime3 {
     chrono::DateTime::parse_from_rfc3339(s)
@@ -157,7 +164,23 @@ struct NodeData {
 struct InodeTable {
     map: HashMap<fileid3, NodeData>,
     by_parent_name: HashMap<(fileid3, String), fileid3>,
+    /// Files not on Drive yet (empty uuid), so `pending_children` needn't
+    /// scan the whole table on every readdir.
+    pending: std::collections::HashSet<fileid3>,
     next_id: fileid3,
+}
+
+impl InodeTable {
+    fn track_pending(&mut self, id: fileid3) {
+        match self.map.get(&id) {
+            Some(nd) if nd.kind == NodeKind::File && nd.uuid.is_empty() => {
+                self.pending.insert(id);
+            }
+            _ => {
+                self.pending.remove(&id);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -315,10 +338,8 @@ struct WriteBuffer {
     /// create avoids a 0-byte `createFileEntry`, which free/legacy plans reject
     /// (HTTP 402 "You can not have empty files").
     existing_uuid: Mutex<Option<String>>,
-    /// Upload target for the create path (when `existing_uuid` is `None`).
-    parent_uuid: String,
-    plain: String,
-    ftype: String,
+    // The create path's target (name, folder) is read from the node at
+    // flush time — a rename moves the node, not this buffer.
     bucket: String,
     mnemonic: String,
     net_user: String,
@@ -549,16 +570,93 @@ impl Inner {
                 existing.file_id = nd.file_id;
                 existing.file_type = nd.file_type;
                 existing.plain_name = nd.plain_name;
-                existing.updated_at = nd.updated_at;
+                // A directory's mtime is bumped locally on every child change
+                // (`touch_dir`); a listing's older `updatedAt` must not undo it.
+                if !(nd.kind == NodeKind::Dir && is_earlier(&nd.updated_at, &existing.updated_at)) {
+                    existing.updated_at = nd.updated_at;
+                }
                 existing.parent_uuid = nd.parent_uuid;
             }
+            t.track_pending(id);
             return id;
         }
         let id = t.next_id;
         t.next_id += 1;
         t.map.insert(id, nd);
         t.by_parent_name.insert(key, id);
+        t.track_pending(id);
         id
+    }
+
+    /// Bump a directory's mtime after one of its children changed. The NFS
+    /// client caches a directory's listing for as long as its attributes stay
+    /// the same, so without this a new/removed/renamed child stays invisible
+    /// to `ls` on the mount.
+    fn touch_dir(&self, id: fileid3) {
+        if let Some(nd) = self.inodes.lock().unwrap().map.get_mut(&id) {
+            let now = now_rfc3339();
+            if is_earlier(&nd.updated_at, &now) {
+                nd.updated_at = now;
+            }
+        }
+    }
+
+    /// A file interned under `dir` that isn't on Drive yet: created over NFS,
+    /// its entry is only made by the first flush (see `create`). Drive
+    /// lookups can't see it, so lookup/readdir/remove/rename check here first.
+    fn pending_child(&self, dir: fileid3, name: &str) -> Option<(fileid3, NodeData)> {
+        let t = self.inodes.lock().unwrap();
+        let id = *t.by_parent_name.get(&(dir, name.to_string()))?;
+        let nd = t.map.get(&id)?;
+        (nd.kind == NodeKind::File && nd.uuid.is_empty()).then(|| (id, nd.clone()))
+    }
+
+    /// Every not-yet-flushed file under `dir` (see `pending_child`).
+    fn pending_children(&self, dir: fileid3) -> Vec<(fileid3, NodeData)> {
+        let t = self.inodes.lock().unwrap();
+        t.pending
+            .iter()
+            .filter_map(|id| t.map.get(id).map(|nd| (*id, nd)))
+            .filter(|(_, nd)| nd.parent == dir && nd.kind == NodeKind::File && nd.uuid.is_empty())
+            .map(|(id, nd)| (id, nd.clone()))
+            .collect()
+    }
+
+    /// After a rename: the node keeps its file id (the client goes on using
+    /// that handle under the new name) and moves to `new_name` under
+    /// `new_parent`; any node that was there (a replaced target) is dropped.
+    fn move_node(&self, old_parent: fileid3, old_name: &str, new_parent: fileid3, new_parent_uuid: &str, new_name: &str) {
+        if old_parent == new_parent && old_name == new_name {
+            return;
+        }
+        let replaced = self
+            .inodes
+            .lock()
+            .unwrap()
+            .by_parent_name
+            .get(&(new_parent, new_name.to_string()))
+            .copied();
+        if let Some(r) = replaced {
+            self.remove_node(r);
+        }
+        let mut t = self.inodes.lock().unwrap();
+        let Some(id) = t.by_parent_name.remove(&(old_parent, old_name.to_string())) else {
+            return;
+        };
+        if let Some(nd) = t.map.get_mut(&id) {
+            nd.parent = new_parent;
+            nd.parent_uuid = new_parent_uuid.to_string();
+            nd.name = new_name.to_string();
+            if nd.kind == NodeKind::File {
+                let (plain, ftype) = split_name(new_name);
+                nd.plain_name = plain;
+                nd.file_type = ftype;
+            } else {
+                nd.plain_name = new_name.to_string();
+            }
+        }
+        t.by_parent_name.insert((new_parent, new_name.to_string()), id);
+        t.track_pending(id);
     }
 
     fn remove_node(&self, id: fileid3) {
@@ -566,6 +664,7 @@ impl Inner {
         if let Some(nd) = t.map.remove(&id) {
             t.by_parent_name.remove(&(nd.parent, nd.name));
         }
+        t.pending.remove(&id);
         drop(t);
         self.readers.lock().unwrap().remove(&id);
         self.writers.lock().unwrap().remove(&id);
@@ -579,9 +678,11 @@ impl Inner {
 
     /// Set a node's Drive uuid (after its entry is created on first flush).
     fn set_node_uuid(&self, id: fileid3, uuid: &str) {
-        if let Some(nd) = self.inodes.lock().unwrap().map.get_mut(&id) {
+        let mut t = self.inodes.lock().unwrap();
+        if let Some(nd) = t.map.get_mut(&id) {
             nd.uuid = uuid.to_string();
         }
+        t.track_pending(id);
     }
 
     /// Update a file node after a flush (new fileId + size).
@@ -723,9 +824,6 @@ impl Inner {
             fail_count: AtomicU32::new(0),
             last_attempt: Mutex::new(Instant::now()),
             existing_uuid: Mutex::new(existing_uuid),
-            parent_uuid: node.parent_uuid.clone(),
-            plain: node.plain_name.clone(),
-            ftype: node.file_type.clone(),
             bucket: creds.bucket().to_string(),
             mnemonic: creds.mnemonic().to_string(),
             net_user: creds.net_user().to_string(),
@@ -758,6 +856,13 @@ impl Inner {
             (wb.write_gen.load(Ordering::SeqCst), wb.size.load(Ordering::SeqCst))
         };
         let existing = wb.existing_uuid.lock().unwrap().clone();
+        // Upload target = where the file is *now*: a rename since this buffer
+        // was made moved the node, not the buffer. A file removed since (its
+        // node is gone) must not be written back at all.
+        if self.node(wb.fileid).is_none() {
+            wb.dirty.store(false, Ordering::SeqCst);
+            return;
+        }
         // A not-yet-created file with no content: don't call createFileEntry with
         // a 0-byte body (free/legacy plans reject empty files with HTTP 402). Stop
         // retrying; if it's later written, `dirty` flips back on and it uploads.
@@ -803,6 +908,13 @@ impl Inner {
                 }
             }
         };
+        // Re-read the target now that the (possibly long) upload is done: a
+        // rename since moved the node, an unlink removed it.
+        let Some(target) = self.node(wb.fileid) else {
+            wb.dirty.store(false, Ordering::SeqCst);
+            return;
+        };
+        let (plain, ftype, parent_uuid) = (target.plain_name, target.file_type, target.parent_uuid);
         let now = now_rfc3339();
         let file_uuid = match existing {
             // Replace an existing Drive entry in place (keeps uuid/name/folder),
@@ -814,9 +926,9 @@ impl Inner {
                         &uuid,
                         &file_id,
                         size,
-                        &wb.plain,
-                        &wb.ftype,
-                        &wb.parent_uuid,
+                        &plain,
+                        &ftype,
+                        &parent_uuid,
                         &wb.bucket,
                         &now,
                         &now,
@@ -824,6 +936,14 @@ impl Inner {
                     .await
                 {
                     Ok(v) => v,
+                    Err(e) if size == 0 && internxt_core::api::api_status(&e) == Some(402) => {
+                        // The plan refuses empty files (free/legacy plans):
+                        // retrying can't help, so stop — unless a write came
+                        // in meanwhile, which gives it content to upload.
+                        wb.clear_dirty_if_unchanged(gen_before);
+                        crate::serve::log::warn(&format!("[nfs] replace refused by the plan, giving up: {e:#}"));
+                        return;
+                    }
                     Err(e) => {
                         wb.log_flush_failure(&format!("[nfs] replace failed: {e:#}"));
                         return;
@@ -838,9 +958,14 @@ impl Inner {
                 if replaced.uuid != uuid {
                     *wb.existing_uuid.lock().unwrap() = Some(replaced.uuid.clone());
                     self.set_node_uuid(wb.fileid, &replaced.uuid);
+                    self.cache.record_gone(&uuid);
                 }
-                // Cached listing would otherwise keep serving the old size.
-                self.cache.invalidate(&wb.parent_uuid);
+                // Cached (or lagging) listing would otherwise keep serving the
+                // old size.
+                self.cache.record_file(
+                    &parent_uuid,
+                    tree::FileItem::written(&replaced.uuid, &plain, &ftype, size, &file_id, &wb.bucket, &now),
+                );
                 replaced.uuid
             }
             // First flush of a new file: create the entry now (with content), then
@@ -848,10 +973,10 @@ impl Inner {
             None => match api
                 .create_file_entry(
                     token,
-                    &wb.plain,
-                    &wb.ftype,
+                    &plain,
+                    &ftype,
                     size,
-                    &wb.parent_uuid,
+                    &parent_uuid,
                     &file_id,
                     &wb.bucket,
                     &now,
@@ -862,7 +987,13 @@ impl Inner {
                 Ok(created) => {
                     *wb.existing_uuid.lock().unwrap() = Some(created.uuid.clone());
                     self.set_node_uuid(wb.fileid, &created.uuid);
-                    self.cache.invalidate(&wb.parent_uuid);
+                    if let Some(parent) = self.node(wb.fileid).map(|n| n.parent) {
+                        self.touch_dir(parent);
+                    }
+                    self.cache.record_file(
+                        &parent_uuid,
+                        tree::FileItem::written(&created.uuid, &plain, &ftype, size, &file_id, &wb.bucket, &now),
+                    );
                     created.uuid
                 }
                 Err(e) => {
@@ -873,7 +1004,7 @@ impl Inner {
         };
 
         crate::serve::thumbnail::upload_thumbnail_best_effort(
-            &net, &api, token, &wb.bucket, &wb.mnemonic, &file_uuid, &wb.ftype, &wb.temp_path,
+            &net, &api, token, &wb.bucket, &wb.mnemonic, &file_uuid, &ftype, &wb.temp_path,
             size, "nfs",
         )
         .await;
@@ -1001,6 +1132,9 @@ impl NFSFileSystem for DriveNfs {
         }
         if name == ".." {
             return Ok(dir.parent);
+        }
+        if let Some((id, _)) = self.inner.pending_child(dirid, &name) {
+            return Ok(id);
         }
         let creds = self.inner.creds();
         let api = DriveApi::for_credentials(&creds);
@@ -1150,6 +1284,7 @@ impl NFSFileSystem for DriveNfs {
             updated_at: now.clone(),
         };
         let id = self.inner.intern(dirid, nd);
+        self.inner.touch_dir(dirid);
         Ok((id, self.inner.make_fattr(id, NodeKind::File, 0, &now)))
     }
 
@@ -1191,7 +1326,9 @@ impl NFSFileSystem for DriveNfs {
             plain_name: plain,
             updated_at: now,
         };
-        Ok(self.inner.intern(dirid, nd))
+        let id = self.inner.intern(dirid, nd);
+        self.inner.touch_dir(dirid);
+        Ok(id)
     }
 
     async fn mkdir(
@@ -1219,12 +1356,9 @@ impl NFSFileSystem for DriveNfs {
             .create_folder(&creds.token, &name, &dir.uuid)
             .await
             .map_err(to_nfs)?;
-        self.inner.cache.invalidate(&dir.uuid);
-        let uuid = created
-            .get("uuid")
-            .and_then(|x| x.as_str())
-            .unwrap_or_default()
-            .to_string();
+        let folder = tree::created_folder(&created, &name);
+        self.inner.cache.record_folder(&dir.uuid, folder.clone());
+        let uuid = folder.uuid;
         let now = now_rfc3339();
         let nd = NodeData {
             uuid,
@@ -1240,6 +1374,7 @@ impl NFSFileSystem for DriveNfs {
             updated_at: now.clone(),
         };
         let id = self.inner.intern(dirid, nd);
+        self.inner.touch_dir(dirid);
         Ok((id, self.inner.make_fattr(id, NodeKind::Dir, 0, &now)))
     }
 
@@ -1252,9 +1387,32 @@ impl NFSFileSystem for DriveNfs {
         if tree::is_virtual(&dir.uuid) {
             return Err(nfsstat3::NFS3ERR_ROFS);
         }
+        // Not on Drive yet: drop it locally, nothing to upload or trash. Under
+        // the buffer's flush lock, so a flush already uploading it finishes
+        // first (and then it *is* on Drive, handled below).
+        if let Some((id, _)) = self.inner.pending_child(dirid, &name) {
+            let wb = self.inner.writer(id);
+            let _g = match &wb {
+                Some(wb) => Some(wb.flush_lock.lock().await),
+                None => None,
+            };
+            if self.inner.pending_child(dirid, &name).is_some() {
+                // A sweep already holding this buffer and queued behind the
+                // flush lock must find nothing left to upload.
+                if let Some(wb) = &wb {
+                    wb.dirty.store(false, Ordering::SeqCst);
+                }
+                self.inner.remove_node(id);
+                self.inner.touch_dir(dirid);
+                return Ok(());
+            }
+        }
         let creds = self.inner.creds();
         let api = DriveApi::for_credentials(&creds);
 
+        // Before resolving it: a flush being waited on may still change its
+        // uuid (an emptied file is recreated).
+        self.quiesce_child(dirid, &name).await;
         if let Some(f) = tree::find_file(&api, &creds.token, &dir.uuid, &name, &self.inner.cache)
             .await
             .map_err(to_nfs)?
@@ -1266,8 +1424,10 @@ impl NFSFileSystem for DriveNfs {
                     .await
                     .map_err(to_nfs)?;
             }
+            self.inner.cache.record_gone(&f.uuid);
             self.inner.cache.invalidate(&dir.uuid);
             self.remove_child(dirid, &name);
+            self.inner.touch_dir(dirid);
             return Ok(());
         }
         if let Some(f) = tree::find_folder(&api, &creds.token, &dir.uuid, &name, &self.inner.cache)
@@ -1281,9 +1441,11 @@ impl NFSFileSystem for DriveNfs {
                     .await
                     .map_err(to_nfs)?;
             }
+            self.inner.cache.record_gone(&f.uuid);
             self.inner.cache.invalidate(&dir.uuid);
             self.inner.cache.invalidate(&f.uuid);
             self.remove_child(dirid, &name);
+            self.inner.touch_dir(dirid);
             return Ok(());
         }
         Err(nfsstat3::NFS3ERR_NOENT)
@@ -1306,44 +1468,169 @@ impl NFSFileSystem for DriveNfs {
         if tree::is_virtual(&src_dir.uuid) || tree::is_virtual(&dst_dir.uuid) {
             return Err(nfsstat3::NFS3ERR_ROFS);
         }
+        // Unsaved writes to the source are flushed first: the rename drops the
+        // node (and its write buffer) under the old name, which would otherwise
+        // discard them. That also turns a source that isn't on Drive yet into
+        // a real entry the rename below can act on.
+        let src_id = self
+            .inner
+            .inodes
+            .lock()
+            .unwrap()
+            .by_parent_name
+            .get(&(from_dirid, src_name.clone()))
+            .copied();
+        if let Some(wb) = src_id.and_then(|id| self.inner.writer(id)) {
+            // A write racing the upload leaves `dirty` set even though the
+            // upload itself worked; flush again a couple of times for that.
+            // A failed upload bumps `fail_count` instead.
+            let mut attempts = 0;
+            while wb.dirty.load(Ordering::SeqCst) {
+                if attempts == 3 {
+                    // Still being written to: ask the client to retry later.
+                    return Err(nfsstat3::NFS3ERR_JUKEBOX);
+                }
+                let fails_before = wb.fail_count.load(Ordering::SeqCst);
+                self.inner.flush_writer(wb.clone()).await;
+                if wb.fail_count.load(Ordering::SeqCst) > fails_before {
+                    // The upload failed; renaming now would lose the data.
+                    return Err(nfsstat3::NFS3ERR_IO);
+                }
+                attempts += 1;
+            }
+        }
+        // One with nothing to flush (created, never written) is just renamed
+        // in the inode table.
         let creds = self.inner.creds();
         let api = DriveApi::for_credentials(&creds);
+        // An existing target on Drive (the "write temp, rename over" save):
+        // a folder can't be replaced; a file is replaced (see below).
+        let dst_existing = if src_name == dst_name && from_dirid == to_dirid {
+            None
+        } else {
+            // Settle the target before resolving it (see `remove`).
+            self.quiesce_child(to_dirid, &dst_name).await;
+            if tree::find_folder(&api, &creds.token, &dst_dir.uuid, &dst_name, &self.inner.cache)
+                .await
+                .map_err(to_nfs)?
+                .is_some()
+            {
+                return Err(nfsstat3::NFS3ERR_EXIST);
+            }
+            tree::find_file(&api, &creds.token, &dst_dir.uuid, &dst_name, &self.inner.cache)
+                .await
+                .map_err(to_nfs)?
+        };
+        if let Some((id, _)) = self.inner.pending_child(from_dirid, &src_name) {
+            // Same file id under the new name (the client keeps its handle).
+            self.quiesce_child(to_dirid, &dst_name).await;
+            self.inner.move_node(from_dirid, &src_name, to_dirid, &dst_dir.uuid, &dst_name);
+            // Its write buffer (if any) stays: uploads take the name and folder
+            // from the node, so the next flush already uses the new ones.
+            let new_id = id;
+            if let Some(d) = &dst_existing {
+                // Taking over an existing file's name: it becomes that entry,
+                // emptied (this source never had content), via the normal
+                // replace path on the next flush.
+                self.inner.set_node_uuid(new_id, &d.uuid);
+                let node = self.inner.node(new_id).ok_or(nfsstat3::NFS3ERR_STALE)?;
+                let wb = self.inner.writer_for(new_id, &node).await?;
+                *wb.existing_uuid.lock().unwrap() = Some(d.uuid.clone());
+                *wb.materialized.lock().await = true;
+                {
+                    let _f = wb.file.lock().await;
+                    wb.write_gen.fetch_add(1, Ordering::SeqCst);
+                }
+                wb.dirty.store(true, Ordering::SeqCst);
+                *wb.last_write.lock().unwrap() = Instant::now();
+            }
+            self.inner.touch_dir(from_dirid);
+            self.inner.touch_dir(to_dirid);
+            return Ok(());
+        }
 
         // Resolve the source (file first, then folder).
         let src_file = tree::find_file(&api, &creds.token, &src_dir.uuid, &src_name, &self.inner.cache)
             .await
             .map_err(to_nfs)?;
-        let (uuid, is_folder, cur_name) = if let Some(f) = src_file {
-            let cur = f.display_name();
-            (f.uuid, false, cur)
+        let src_item = if let Some(f) = src_file {
+            tree::DriveItem::File(f)
         } else {
             match tree::find_folder(&api, &creds.token, &src_dir.uuid, &src_name, &self.inner.cache)
                 .await
                 .map_err(to_nfs)?
             {
-                Some(f) => (f.uuid, true, f.plain_name),
+                Some(f) => tree::DriveItem::Folder(f),
                 None => return Err(nfsstat3::NFS3ERR_NOENT),
             }
         };
+        let uuid = src_item.uuid().to_string();
+        let is_folder = src_item.is_folder();
+        let cur_name = src_item.name();
 
-        if src_dir.uuid != dst_dir.uuid {
-            if is_folder {
-                api.move_folder(&creds.token, &uuid, &dst_dir.uuid).await.map_err(to_nfs)?;
-            } else {
-                api.move_file(&creds.token, &uuid, &dst_dir.uuid).await.map_err(to_nfs)?;
+        // Replace an existing target file: trash it first, put it back if
+        // the rename then fails.
+        let replaced = match dst_existing {
+            Some(d) if d.uuid != uuid => {
+                if is_folder {
+                    return Err(nfsstat3::NFS3ERR_EXIST);
+                }
+                self.quiesce_child(to_dirid, &dst_name).await;
+                api.trash_items(&creds.token, json!([{ "uuid": d.uuid, "type": "file" }]))
+                    .await
+                    .map_err(to_nfs)?;
+                self.inner.cache.record_gone(&d.uuid);
+                Some(d)
             }
+            _ => None,
+        };
+        let res: anyhow::Result<()> = async {
+            if src_dir.uuid != dst_dir.uuid {
+                if is_folder {
+                    api.move_folder(&creds.token, &uuid, &dst_dir.uuid).await?;
+                } else {
+                    // Only a move that keeps the name can collide with the
+                    // just-trashed target.
+                    tree::retry_while_name_held(replaced.is_some() && cur_name == dst_name, || {
+                        api.move_file(&creds.token, &uuid, &dst_dir.uuid)
+                    })
+                    .await?;
+                }
+                // Recorded now, so a failing rename below can't leave an older
+                // record showing the item in its old folder.
+                self.inner.cache.record_renamed(&dst_dir.uuid, &src_item, &cur_name);
+            }
+            if cur_name != dst_name {
+                if is_folder {
+                    api.rename_folder(&creds.token, &uuid, &dst_name).await?;
+                } else {
+                    let (plain, ftype) = split_name(&dst_name);
+                    tree::retry_while_name_held(replaced.is_some(), || {
+                        api.rename_file(&creds.token, &uuid, &plain, &ftype)
+                    })
+                    .await?;
+                }
+            }
+            Ok(())
         }
-        if cur_name != dst_name {
-            if is_folder {
-                api.rename_folder(&creds.token, &uuid, &dst_name).await.map_err(to_nfs)?;
-            } else {
-                let (plain, ftype) = split_name(&dst_name);
-                api.rename_file(&creds.token, &uuid, &plain, &ftype).await.map_err(to_nfs)?;
+        .await;
+        if let Err(e) = res {
+            if let Some(d) = replaced {
+                match api.move_file(&creds.token, &d.uuid, &dst_dir.uuid).await {
+                    Ok(_) => self.inner.cache.record_file(&dst_dir.uuid, d),
+                    Err(r) => crate::serve::log::warn(&format!(
+                        "[nfs] rename failed, and restoring the replaced '{dst_name}' from the trash also failed: {r:#}"
+                    )),
+                }
             }
+            self.inner.cache.invalidate(&src_dir.uuid);
+            return Err(to_nfs(e));
         }
         self.inner.cache.invalidate(&src_dir.uuid);
-        self.inner.cache.invalidate(&dst_dir.uuid);
-        self.remove_child(from_dirid, &src_name);
+        self.inner.cache.record_renamed(&dst_dir.uuid, &src_item, &dst_name);
+        self.inner.move_node(from_dirid, &src_name, to_dirid, &dst_dir.uuid, &dst_name);
+        self.inner.touch_dir(from_dirid);
+        self.inner.touch_dir(to_dirid);
         Ok(())
     }
 
@@ -1378,6 +1665,12 @@ impl NFSFileSystem for DriveNfs {
             let nd = self.inner.node_from_file(dirid, &dir.uuid, f);
             let id = self.inner.intern(dirid, nd);
             all.push((id, NodeKind::File, f.size, f.display_name(), f.updated_at.clone()));
+        }
+        // Files created here but not flushed to Drive yet.
+        for (id, nd) in self.inner.pending_children(dirid) {
+            if !all.iter().any(|e| e.0 == id || e.3 == nd.name) {
+                all.push((id, NodeKind::File, nd.size, nd.name, nd.updated_at));
+            }
         }
         all.sort_by_key(|e| e.0);
 
@@ -1418,6 +1711,24 @@ impl NFSFileSystem for DriveNfs {
 }
 
 impl DriveNfs {
+    /// Before the file `name` in `dir` is deleted or replaced: let a flush
+    /// already uploading it finish, and make sure no later one writes it back
+    /// (unsaved writes to a file being deleted are moot).
+    async fn quiesce_child(&self, dir: fileid3, name: &str) {
+        let id = self
+            .inner
+            .inodes
+            .lock()
+            .unwrap()
+            .by_parent_name
+            .get(&(dir, name.to_string()))
+            .copied();
+        if let Some(wb) = id.and_then(|id| self.inner.writer(id)) {
+            let _g = wb.flush_lock.lock().await;
+            wb.dirty.store(false, Ordering::SeqCst);
+        }
+    }
+
     /// Drop a stale interned child (and its reader/writer) after a mutation.
     fn remove_child(&self, parent: fileid3, name: &str) {
         let id = self
@@ -1469,9 +1780,6 @@ mod tests {
             fail_count: AtomicU32::new(0),
             last_attempt: Mutex::new(Instant::now()),
             existing_uuid: Mutex::new(None),
-            parent_uuid: String::new(),
-            plain: "test".to_string(),
-            ftype: String::new(),
             bucket: String::new(),
             mnemonic: String::new(),
             net_user: String::new(),
