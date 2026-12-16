@@ -24,6 +24,54 @@ pub fn bar_sink(pb: &ProgressBar) -> Arc<dyn internxt_core::ProgressSink> {
     Arc::new(BarSink(pb.clone()))
 }
 
+/// Progress for a transfer that may be retried: each attempt reports through
+/// its own sink ([`Self::attempt`]), and [`Self::rewind`] takes everything the
+/// current attempt reported back off the shared bar and cuts that attempt
+/// off, so progress a cancelled multipart task reports late can't leak in.
+pub struct CountingSink {
+    pb: ProgressBar,
+    current: std::sync::Mutex<Option<Arc<AttemptSink>>>,
+}
+
+pub struct AttemptSink {
+    pb: ProgressBar,
+    /// (still counting, bytes reported)
+    state: std::sync::Mutex<(bool, u64)>,
+}
+
+impl CountingSink {
+    pub fn new(pb: &ProgressBar) -> Arc<Self> {
+        Arc::new(CountingSink { pb: pb.clone(), current: std::sync::Mutex::new(None) })
+    }
+
+    /// A fresh sink for the next attempt.
+    pub fn attempt(&self) -> Arc<dyn internxt_core::ProgressSink> {
+        let s = Arc::new(AttemptSink { pb: self.pb.clone(), state: std::sync::Mutex::new((true, 0)) });
+        *self.current.lock().unwrap() = Some(s.clone());
+        s
+    }
+
+    /// Remove everything the current attempt reported from the bar.
+    pub fn rewind(&self) {
+        if let Some(s) = self.current.lock().unwrap().take() {
+            let mut st = s.state.lock().unwrap();
+            st.0 = false;
+            self.pb.dec(st.1);
+            st.1 = 0;
+        }
+    }
+}
+
+impl internxt_core::ProgressSink for AttemptSink {
+    fn inc(&self, bytes: u64) {
+        let mut st = self.state.lock().unwrap();
+        if st.0 {
+            st.1 += bytes;
+            self.pb.inc(bytes);
+        }
+    }
+}
+
 static JSON: AtomicBool = AtomicBool::new(false);
 static NON_INTERACTIVE: AtomicBool = AtomicBool::new(false);
 static NO_TIMEOUT: AtomicBool = AtomicBool::new(false);

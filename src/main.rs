@@ -11,6 +11,7 @@ mod net_client;
 mod nfs;
 mod output;
 mod paths;
+mod retry;
 #[cfg(any(feature = "webdav", feature = "fuse", feature = "smb", feature = "nfs", feature = "sftp"))]
 mod serve;
 pub(crate) mod session_creds;
@@ -1674,6 +1675,15 @@ async fn main() {
         std::env::var("IXR_INTERNXT_CLIENT").unwrap_or_else(|_| "internxt-cli-rust".to_string()),
         std::env::var("IXR_INTERNXT_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
     );
+    // User-Agent on every request. Core defaults it to `<client>/<version>`
+    // (Internxt's Cloudflare WAF 403s requests that send none);
+    // IXR_USER_AGENT overrides it for ad-hoc use.
+    if let Ok(ua) = std::env::var("IXR_USER_AGENT")
+        && !ua.trim().is_empty()
+        && !internxt_core::config::set_user_agent(ua)
+    {
+        eprintln!("Warning: ignoring IXR_USER_AGENT: not a valid HTTP header value");
+    }
     let cli = Cli::parse();
     output::set_json(cli.json);
     output::set_non_interactive(cli.non_interactive);
