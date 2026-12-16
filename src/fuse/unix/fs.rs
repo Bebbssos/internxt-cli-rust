@@ -92,6 +92,28 @@ fn parse_time(s: &str) -> SystemTime {
 /// Falls back to `tid` itself when /proc can't say (`hidepid`, another pid
 /// namespace); such a closer's flush then doesn't upload, and release does —
 /// only the close() error report is lost.
+/// Whether `rename` can honour `flags`: none, or (Linux) only
+/// `RENAME_NOREPLACE`. fuser defines the named `renameat2` flags only on Linux;
+/// elsewhere any flag bit is one we can't interpret.
+#[cfg(target_os = "linux")]
+fn rename_flags_supported(flags: RenameFlags) -> bool {
+    (flags - RenameFlags::RENAME_NOREPLACE).is_empty()
+}
+#[cfg(not(target_os = "linux"))]
+fn rename_flags_supported(flags: RenameFlags) -> bool {
+    flags.is_empty()
+}
+
+/// `RENAME_NOREPLACE`: fail with EEXIST instead of replacing the target.
+#[cfg(target_os = "linux")]
+fn rename_noreplace(flags: RenameFlags) -> bool {
+    flags.contains(RenameFlags::RENAME_NOREPLACE)
+}
+#[cfg(not(target_os = "linux"))]
+fn rename_noreplace(_flags: RenameFlags) -> bool {
+    false
+}
+
 fn tgid(tid: u32) -> u32 {
     std::fs::read_to_string(format!("/proc/{tid}/status"))
         .ok()
@@ -1790,8 +1812,9 @@ impl Filesystem for InxtFs {
                 reply.error(Errno::EROFS);
                 return;
             }
-            if flags.contains(RenameFlags::RENAME_EXCHANGE) {
-                // Drive has no atomic swap.
+            if !rename_flags_supported(flags) {
+                // Drive has no atomic swap (RENAME_EXCHANGE); other flags are
+                // unknown to us and are refused rather than ignored.
                 reply.error(Errno::EINVAL);
                 return;
             }
@@ -1872,7 +1895,7 @@ impl Filesystem for InxtFs {
                     }
                 };
                 if dst_folder.is_some() {
-                    reply.error(if flags.contains(RenameFlags::RENAME_NOREPLACE) {
+                    reply.error(if rename_noreplace(flags) {
                         Errno::EEXIST
                     } else if is_folder {
                         Errno::ENOTEMPTY
@@ -1882,7 +1905,7 @@ impl Filesystem for InxtFs {
                     return;
                 }
                 if let Some(d) = dst_file {
-                    if flags.contains(RenameFlags::RENAME_NOREPLACE) {
+                    if rename_noreplace(flags) {
                         reply.error(Errno::EEXIST);
                         return;
                     }
