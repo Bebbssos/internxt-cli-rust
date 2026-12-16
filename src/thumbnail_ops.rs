@@ -106,8 +106,8 @@ pub async fn generate(id: Option<&str>, path: Option<&str>) -> Result<()> {
     let size = meta.size.0;
     if !internxt_core::thumbnail::is_image_thumbnailable(&file_type, size) {
         return Err(anyhow!(
-            "Not a thumbnailable image (type '{file_type}', {size} bytes). \
-             Supported: jpg/png/webp/gif/tiff up to 500MB."
+            "Not a thumbnailable image (type '{file_type}', {size} bytes). Supported: {}.",
+            internxt_core::thumbnail::thumbnailable_summary()
         ));
     }
     let file_id = meta

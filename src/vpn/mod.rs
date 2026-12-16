@@ -24,10 +24,31 @@ use crate::auth;
 use crate::output;
 use crate::session_creds::{spawn_refresh, SharedCreds};
 
+/// Whether a failed VPN locations call is the VPN API refusing a Free
+/// account (401), as opposed to a dead session. Free accounts get a 401 there
+/// (the VPN API only knows paid plans); the official extension treats that as
+/// "anonymous" and offers France, the free location, which is also what works
+/// for a Free account's proxy. A session the Drive API also refuses is a real
+/// auth problem and is reported as such.
+async fn free_plan_refusal(creds: &internxt_core::Credentials, err: &anyhow::Error) -> bool {
+    if internxt_core::api::api_status(err) != Some(401) {
+        return false;
+    }
+    let drive = internxt_core::api::DriveApi::for_credentials(creds);
+    drive.space_limit(&creds.token).await.is_ok()
+}
+
 pub async fn locations() -> Result<()> {
     let creds = auth::get_auth_details().await?;
     let api = VpnApi::new();
-    let zones = api.available_locations(&creds.token).await?;
+    let zones = match api.available_locations(&creds.token).await {
+        Ok(z) => z,
+        Err(e) if free_plan_refusal(&creds, &e).await => {
+            output::status_err("Your plan has no VPN locations of its own; the free location is available.");
+            vec![VpnLocation::from_str("FR")?]
+        }
+        Err(e) => return Err(e),
+    };
 
     if output::is_json() {
         let list: Vec<_> = zones.iter().map(|l| serde_json::json!({ "code": l.code(), "label": l.label() })).collect();
@@ -84,15 +105,19 @@ pub async fn proxy(
     // handle()'s error return). The server is still the real authority —
     // this is just so the user finds out immediately instead of via a pile
     // of failed requests. Doesn't block startup if the check itself fails.
-    if let Ok(available) = VpnApi::new().available_locations(&creds.token).await {
-        if !available.iter().any(|l| l.code() == location.code()) {
-            let known: Vec<&str> = available.iter().map(|l| l.code()).collect();
-            output::status_err(&format!(
-                "Warning: location {} isn't in your plan's available VPN locations ({}) — every connection will likely be refused upstream.",
-                location.code(),
-                if known.is_empty() { "none".to_string() } else { known.join(", ") }
-            ));
-        }
+    let available = match VpnApi::new().available_locations(&creds.token).await {
+        Err(e) if free_plan_refusal(&creds, &e).await => VpnLocation::from_str("FR").map(|l| vec![l]),
+        other => other,
+    };
+    if let Ok(available) = available
+        && !available.iter().any(|l| l.code() == location.code())
+    {
+        let known: Vec<&str> = available.iter().map(|l| l.code()).collect();
+        output::status_err(&format!(
+            "Warning: location {} isn't in your plan's available VPN locations ({}) — every connection will likely be refused upstream.",
+            location.code(),
+            if known.is_empty() { "none".to_string() } else { known.join(", ") }
+        ));
     }
 
     let shared = Arc::new(SharedCreds::new(creds));
