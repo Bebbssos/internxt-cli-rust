@@ -224,7 +224,7 @@ fn env_no_persist() -> bool {
     std::env::var("IXR_NO_PERSIST").is_ok()
 }
 
-/// `IXR_WORKSPACE_ID`: mirrors og's docker-entrypoint `INXT_WORKSPACE_ID`, but
+/// `IXR_WORKSPACE_ID`: mirrors upstream's docker-entrypoint `INXT_WORKSPACE_ID`, but
 /// scoped to this invocation only instead of persisting via `workspaces use`.
 /// Never written to disk.
 fn env_workspace_override() -> Option<String> {

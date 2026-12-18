@@ -204,22 +204,6 @@ pub(crate) fn walk_local(
     }
 }
 
-/// Extract the EXISTS items from one folder-content page (`.folders`/`.files` for
-/// personal, `.result` for workspace), filtering trashed entries.
-fn page_items(page: &Value, key: &str) -> Vec<Value> {
-    page.get(key)
-        .or_else(|| page.get("result"))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|item| {
-            let status = item.get("status").and_then(|s| s.as_str()).unwrap_or("");
-            status.is_empty() || status == "EXISTS"
-        })
-        .collect()
-}
-
 /// Whether the one-request folder-tree lookup may be used (default on). Set
 /// `IXR_FOLDER_TREE` to `0`/`false`/`no`/`off` (case-insensitive) to force the
 /// per-folder walk everywhere the remote inventory is built (`sync up`,
@@ -235,7 +219,7 @@ fn folder_tree_enabled() -> bool {
     }
 }
 
-/// Read one folder's files (paginated), as (rel path, record) pairs.
+/// Read one folder's files (all pages), as (rel path, record) pairs.
 ///
 /// The single place file records are decoded, shared by both inventory paths —
 /// so a file looks exactly the same whether the folder was discovered by the
@@ -247,49 +231,40 @@ async fn collect_folder_files(
     uuid: &str,
 ) -> Result<Vec<(String, RemoteFile)>> {
     let mut files: Vec<(String, RemoteFile)> = Vec::new();
-    let mut offset = 0u32;
-    loop {
-        let page = api.get_folder_subfiles(token, uuid, offset).await?;
-        let items = page_items(&page, "files");
-        let got = items.len() as u32;
-        for it in &items {
-            let plain = it.get("plainName").and_then(|s| s.as_str()).unwrap_or("");
-            let ftype = it.get("type").and_then(|s| s.as_str()).unwrap_or("");
-            let fuuid = it.get("uuid").and_then(|s| s.as_str()).unwrap_or("");
-            if fuuid.is_empty() {
-                continue;
-            }
-            let name = if ftype.is_empty() {
-                plain.to_string()
-            } else {
-                format!("{plain}.{ftype}")
-            };
-            let crel = join_rel(rel, &name);
-            let mtime = it
-                .get("modificationTime")
-                .and_then(|s| s.as_str())
-                .or_else(|| it.get("updatedAt").and_then(|s| s.as_str()))
-                .map(rfc3339_secs)
-                .unwrap_or(0);
-            files.push((
-                crel,
-                RemoteFile {
-                    uuid: fuuid.to_string(),
-                    size: it.get("size").map(value_size).unwrap_or(0),
-                    mtime,
-                    file_id: it
-                        .get("fileId")
-                        .and_then(|s| s.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string()),
-                    bucket: it.get("bucket").and_then(|s| s.as_str()).unwrap_or("").to_string(),
-                },
-            ));
+    // Core's cursor listing already drops non-EXISTS (trashed/removed) items.
+    for it in &api.list_folder_subfiles(token, uuid).await? {
+        let plain = it.get("plainName").and_then(|s| s.as_str()).unwrap_or("");
+        let ftype = it.get("type").and_then(|s| s.as_str()).unwrap_or("");
+        let fuuid = it.get("uuid").and_then(|s| s.as_str()).unwrap_or("");
+        if fuuid.is_empty() {
+            continue;
         }
-        if got < 50 {
-            break;
-        }
-        offset += got;
+        let name = if ftype.is_empty() {
+            plain.to_string()
+        } else {
+            format!("{plain}.{ftype}")
+        };
+        let crel = join_rel(rel, &name);
+        let mtime = it
+            .get("modificationTime")
+            .and_then(|s| s.as_str())
+            .or_else(|| it.get("updatedAt").and_then(|s| s.as_str()))
+            .map(rfc3339_secs)
+            .unwrap_or(0);
+        files.push((
+            crel,
+            RemoteFile {
+                uuid: fuuid.to_string(),
+                size: it.get("size").map(value_size).unwrap_or(0),
+                mtime,
+                file_id: it
+                    .get("fileId")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                bucket: it.get("bucket").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+            },
+        ));
     }
     Ok(files)
 }
@@ -416,12 +391,9 @@ async fn build_remote_tree_walk(
 
     let mut stack = vec![(String::new(), root_uuid.to_string())];
     while let Some((rel, uuid)) = stack.pop() {
-        // Subfolders (paginated).
-        let mut offset = 0u32;
-        loop {
-            let page = api.get_folder_subfolders(token, &uuid, offset).await?;
-            let items = page_items(&page, "folders");
-            let got = items.len() as u32;
+        // Subfolders (all pages).
+        {
+            let items = api.list_folder_subfolders(token, &uuid).await?;
             for it in &items {
                 let name = it.get("plainName").and_then(|s| s.as_str()).unwrap_or("");
                 let cuuid = it.get("uuid").and_then(|s| s.as_str()).unwrap_or("");
@@ -432,12 +404,8 @@ async fn build_remote_tree_walk(
                 dirs.insert(crel.clone(), cuuid.to_string());
                 stack.push((crel, cuuid.to_string()));
             }
-            if got < 50 {
-                break;
-            }
-            offset += got;
         }
-        // Subfiles (paginated).
+        // Subfiles (all pages).
         files.extend(collect_folder_files(api, token, &rel, &uuid).await?);
     }
     Ok((files, dirs))

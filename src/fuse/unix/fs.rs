@@ -86,6 +86,45 @@ fn parse_time(s: &str) -> SystemTime {
         .unwrap_or(UNIX_EPOCH)
 }
 
+/// The process (thread-group) id of the thread `tid`. FUSE requests carry the
+/// calling *thread's* id, so a handle opened on one thread and closed on
+/// another (Go, the JVM, GIO thread pools) must be compared by process.
+/// Falls back to `tid` itself when /proc can't say (`hidepid`, another pid
+/// namespace); such a closer's flush then doesn't upload, and release does —
+/// only the close() error report is lost.
+/// Whether `rename` can honour `flags`: none, or (Linux) only
+/// `RENAME_NOREPLACE`. fuser defines the named `renameat2` flags only on Linux;
+/// elsewhere any flag bit is one we can't interpret.
+#[cfg(target_os = "linux")]
+fn rename_flags_supported(flags: RenameFlags) -> bool {
+    (flags - RenameFlags::RENAME_NOREPLACE).is_empty()
+}
+#[cfg(not(target_os = "linux"))]
+fn rename_flags_supported(flags: RenameFlags) -> bool {
+    flags.is_empty()
+}
+
+/// `RENAME_NOREPLACE`: fail with EEXIST instead of replacing the target.
+#[cfg(target_os = "linux")]
+fn rename_noreplace(flags: RenameFlags) -> bool {
+    flags.contains(RenameFlags::RENAME_NOREPLACE)
+}
+#[cfg(not(target_os = "linux"))]
+fn rename_noreplace(_flags: RenameFlags) -> bool {
+    false
+}
+
+fn tgid(tid: u32) -> u32 {
+    std::fs::read_to_string(format!("/proc/{tid}/status"))
+        .ok()
+        .and_then(|st| {
+            st.lines()
+                .find_map(|l| l.strip_prefix("Tgid:"))
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(tid)
+}
+
 /// Map any internal error to an errno for the kernel.
 fn errno(_e: &anyhow::Error) -> Errno {
     Errno::EIO
@@ -272,16 +311,17 @@ struct WriteHandle {
     /// Whether the buffer differs from what's on Drive (needs upload on release).
     dirty: AtomicBool,
     size: AtomicU64,
-    // Upload target.
-    parent_uuid: String,
-    plain: String,
-    ftype: String,
+    // Upload target: name and folder come from the node at upload time (a
+    // rename moves the node, not this handle).
     bucket: String,
     mnemonic: String,
     net_user: String,
     net_pass: String,
     // Existing entry to replace (trash/delete) after the new one is created.
     existing_uuid: Mutex<Option<String>>,
+    /// Pid of the process that opened this handle. Only its own close
+    /// uploads from `flush` — see `flush`.
+    opener_pid: u32,
     // Source for lazy materialization of existing content.
     base_file_id: Option<String>,
     base_bucket: String,
@@ -319,6 +359,20 @@ impl WriteHandle {
     }
 }
 
+/// Per-inode "upload in flight" marker (see `Inner::pending_uploads`): the
+/// lock an upload holds, plus how many registrations still use it, so the
+/// map entry outlives every queued upload — not just the first to finish.
+struct PendingUpload {
+    mutex: tokio::sync::Mutex<()>,
+    users: std::sync::atomic::AtomicUsize,
+}
+
+impl PendingUpload {
+    fn lock(&self) -> impl std::future::Future<Output = tokio::sync::MutexGuard<'_, ()>> {
+        self.mutex.lock()
+    }
+}
+
 /// Shared, cloneable server state.
 pub struct Inner {
     shared: Arc<SharedCreds>,
@@ -338,7 +392,7 @@ pub struct Inner {
     /// otherwise build a `ReadHandle` from a stale/empty `file_id` and fail
     /// with a raw server error ("File id is malformed"). `open()` waits on
     /// the per-inode lock here before proceeding, instead of racing ahead.
-    pending_uploads: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+    pending_uploads: Mutex<HashMap<u64, Arc<PendingUpload>>>,
 }
 
 impl Inner {
@@ -465,6 +519,35 @@ impl Inner {
         t.map.insert(ino, nd);
         t.by_parent_name.insert(key, ino);
         ino
+    }
+
+    /// After a rename: the inode keeps its number (the kernel goes on using
+    /// it under the new name) and moves to `new_name` under `new_parent`; any
+    /// inode that was there (a replaced target) is dropped.
+    fn move_node(&self, old_parent: u64, old_name: &str, new_parent: u64, new_parent_uuid: &str, new_name: &str) {
+        if old_parent == new_parent && old_name == new_name {
+            return;
+        }
+        let mut t = self.inodes.lock().unwrap();
+        if let Some(replaced) = t.by_parent_name.remove(&(new_parent, new_name.to_string())) {
+            t.map.remove(&replaced);
+        }
+        let Some(ino) = t.by_parent_name.remove(&(old_parent, old_name.to_string())) else {
+            return;
+        };
+        if let Some(nd) = t.map.get_mut(&ino) {
+            nd.parent = new_parent;
+            nd.parent_uuid = new_parent_uuid.to_string();
+            nd.name = new_name.to_string();
+            if nd.kind == NodeKind::File {
+                let (plain, ftype) = split_name(new_name);
+                nd.plain_name = plain;
+                nd.file_type = ftype;
+            } else {
+                nd.plain_name = new_name.to_string();
+            }
+        }
+        t.by_parent_name.insert((new_parent, new_name.to_string()), ino);
     }
 
     /// Drop an inode and its parent-name index entry.
@@ -601,27 +684,40 @@ impl Inner {
     /// to hold for its duration. Reuses an existing entry if one is already
     /// registered (e.g. overlapping writes to the same inode), so waiters
     /// queue behind whichever upload is currently running.
-    fn begin_pending_upload(&self, ino: u64) -> Arc<tokio::sync::Mutex<()>> {
-        self.pending_uploads
-            .lock()
-            .unwrap()
+    fn begin_pending_upload(&self, ino: u64) -> Arc<PendingUpload> {
+        let mut m = self.pending_uploads.lock().unwrap();
+        let entry = m
             .entry(ino)
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+            .or_insert_with(|| {
+                Arc::new(PendingUpload {
+                    mutex: tokio::sync::Mutex::new(()),
+                    users: std::sync::atomic::AtomicUsize::new(0),
+                })
+            })
+            .clone();
+        entry.users.fetch_add(1, Ordering::SeqCst);
+        entry
     }
 
-    /// Clear the pending-upload marker for `ino`, but only if it's still the
-    /// same lock we registered (a later writer may have already replaced it).
-    fn end_pending_upload(&self, ino: u64, lock: &Arc<tokio::sync::Mutex<()>>) {
+    /// Drop one registration of the pending-upload marker for `ino`; the map
+    /// entry goes once its last user is done (another upload queued on the
+    /// same lock keeps it, so `open()` still waits for that one), and only if
+    /// it's still the same marker (a stale call can't clobber a newer one).
+    fn end_pending_upload(&self, ino: u64, lock: &Arc<PendingUpload>) {
         let mut m = self.pending_uploads.lock().unwrap();
-        if m.get(&ino).is_some_and(|cur| Arc::ptr_eq(cur, lock)) {
+        if !m.get(&ino).is_some_and(|cur| Arc::ptr_eq(cur, lock)) {
+            return;
+        }
+        let before = lock.users.load(Ordering::SeqCst);
+        lock.users.store(before.saturating_sub(1), Ordering::SeqCst);
+        if before <= 1 {
             m.remove(&ino);
         }
     }
 
     /// The in-flight upload lock for `ino`, if any. `open()` waits on this
     /// before building a read handle so it doesn't race a finalize in progress.
-    fn pending_upload(&self, ino: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
+    fn pending_upload(&self, ino: u64) -> Option<Arc<PendingUpload>> {
         self.pending_uploads.lock().unwrap().get(&ino).cloned()
     }
 
@@ -660,15 +756,55 @@ impl Inner {
     /// the node either way (see `record_finalize_result`); the caller
     /// (`release`) still logs the error itself, unchanged.
     async fn finalize_write(&self, wh: Arc<WriteHandle>) -> Result<()> {
-        if !wh.dirty.load(Ordering::SeqCst) {
-            return Ok(());
-        }
         let result = self.finalize_write_inner(&wh).await;
         self.record_finalize_result(wh.ino, &result);
         result
     }
 
+    /// Upload `wh` if it has unsaved writes, serialized per inode behind the
+    /// pending-upload lock (so `open()` waits for it, and two closes of the
+    /// same file can't upload concurrently). Returns `None` when there was
+    /// nothing to upload. Called from `flush` — which the writer's `close()`
+    /// waits on, so an upload failure reaches the application as a `close()`
+    /// error and a reopen right after `close()` sees the finished upload — and
+    /// again from `release` as a fallback (a no-op if `flush` already did it).
+    async fn upload_if_dirty(&self, wh: &Arc<WriteHandle>) -> Option<Result<()>> {
+        let lock = self.begin_pending_upload(wh.ino);
+        let guard = lock.lock().await;
+        let result = self.upload_if_dirty_locked(wh).await;
+        drop(guard);
+        self.end_pending_upload(wh.ino, &lock);
+        result
+    }
+
+    /// [`Self::upload_if_dirty`] for a caller already holding the inode's
+    /// pending-upload lock.
+    async fn upload_if_dirty_locked(&self, wh: &Arc<WriteHandle>) -> Option<Result<()>> {
+        if wh.dirty.swap(false, Ordering::SeqCst) {
+            let path = self.path_of(wh.ino);
+            log(&format!("[UPLOAD] {path} ({} bytes)", wh.size.load(Ordering::SeqCst)));
+            let r = self.finalize_write(wh.clone()).await;
+            match &r {
+                Ok(()) => log(&format!("[UPLOAD] {path} done")),
+                Err(e) => {
+                    // Keep the bytes marked unsaved: a later flush/release retries.
+                    wh.dirty.store(true, Ordering::SeqCst);
+                    crate::serve::log::warn(&format!("[ERROR] upload {path} failed: {e:#}"));
+                }
+            }
+            Some(r)
+        } else {
+            None
+        }
+    }
+
     async fn finalize_write_inner(&self, wh: &WriteHandle) -> Result<()> {
+        // Upload target = where the file is *now* (a rename moves the node,
+        // not this handle). A file unlinked or replaced since has no node any
+        // more: its pending bytes must not be written back.
+        if self.node(wh.ino).is_none() {
+            return Ok(());
+        }
         {
             let mut f = wh.file.lock().await;
             f.flush().await?;
@@ -686,6 +822,12 @@ impl Inner {
             internxt_core::transfer::upload_file_to_network(&net, &wh.bucket, &wh.mnemonic, &wh.temp_path, size, None)
                 .await?
         };
+        // Re-read the target now that the (possibly long) upload is done: a
+        // rename since moved the node, an unlink removed it.
+        let Some(target) = self.node(wh.ino) else {
+            return Ok(());
+        };
+        let (plain, ftype, parent_uuid) = (target.plain_name, target.file_type, target.parent_uuid);
         let now = now_rfc3339();
         // If this handle wraps an existing Drive file, replace its content in
         // place (PUT /files/{uuid}) — keeps the same uuid/name/folder and swaps
@@ -694,58 +836,69 @@ impl Inner {
         // Truncating to zero bytes is the exception: the API 500s on an empty
         // fileId, so core recreates the entry and returns a new uuid, which the
         // node adopts below like any other result.
-        let old = wh.existing_uuid.lock().unwrap().take();
-        let result_uuid = match old {
+        let old = wh.existing_uuid.lock().unwrap().clone();
+        let result = match &old {
             Some(old_uuid) => api
                 .replace_file_or_recreate(
                     token,
-                    &old_uuid,
+                    old_uuid,
                     &file_id,
                     size,
-                    &wh.plain,
-                    &wh.ftype,
-                    &wh.parent_uuid,
+                    &plain,
+                    &ftype,
+                    &parent_uuid,
                     &wh.bucket,
                     &now,
                     &now,
                 )
-                .await?
-                .uuid,
+                .await?,
             None => {
                 api.create_file_entry(
                     token,
-                    &wh.plain,
-                    &wh.ftype,
+                    &plain,
+                    &ftype,
                     size,
-                    &wh.parent_uuid,
+                    &parent_uuid,
                     &file_id,
                     &wh.bucket,
                     &now,
                     &now,
                 )
                 .await?
-                .uuid
             }
         };
+        let result_uuid = result.uuid.clone();
+        // A later flush on this same handle (more writes after a close of a
+        // dup'd fd) must replace this entry, not create a second one.
+        *wh.existing_uuid.lock().unwrap() = Some(result_uuid.clone());
 
         crate::serve::thumbnail::upload_thumbnail_best_effort(
-            &net, &api, token, &wh.bucket, &wh.mnemonic, &result_uuid, &wh.ftype, &wh.temp_path,
+            &net, &api, token, &wh.bucket, &wh.mnemonic, &result_uuid, &ftype, &wh.temp_path,
             size, "fuse",
         )
         .await;
 
         let mut t = self.inodes.lock().unwrap();
         if let Some(nd) = t.map.get_mut(&wh.ino) {
-            nd.uuid = result_uuid;
-            nd.file_id = if file_id.is_empty() { None } else { Some(file_id) };
+            nd.uuid = result_uuid.clone();
+            nd.file_id = if file_id.is_empty() { None } else { Some(file_id.clone()) };
             nd.size = size;
-            nd.updated_at = now;
+            nd.updated_at = now.clone();
             nd.bucket = wh.bucket.clone();
         }
         drop(t);
         // New/updated file must show up immediately for this process's own
-        // subsequent lookups/readdir, same as folder mutations already do.
-        self.cache.invalidate(&wh.parent_uuid);
+        // subsequent lookups/readdir — recorded, since the listing lags.
+        if let Some(old_uuid) = &old
+            && *old_uuid != result_uuid
+        {
+            self.cache.record_gone(old_uuid);
+        }
+        self.cache
+            .record_file(
+                &parent_uuid,
+                tree::FileItem::written(&result_uuid, &plain, &ftype, size, &file_id, &wh.bucket, &now),
+            );
         Ok(())
     }
 }
@@ -1040,8 +1193,9 @@ impl Filesystem for InxtFs {
         reply.ok();
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let inner = self.inner.clone();
+        let req_pid = tgid(req.pid());
         self.rt.spawn(async move {
             let mode = match flags.acc_mode() {
                 OpenAccMode::O_RDONLY => "ro",
@@ -1058,22 +1212,27 @@ impl Filesystem for InxtFs {
                 return;
             }
             let write = !matches!(flags.acc_mode(), OpenAccMode::O_RDONLY);
-            if !write {
-                // A write to this same inode may have just `release()`d — FUSE
-                // release doesn't block the writer's `close()`, so its
-                // `finalize_write` upload can still be running here. Wait for
-                // it instead of racing ahead with a stale/empty file_id (see
-                // `pending_uploads` doc comment on `Inner`).
-                if let Some(lock) = inner.pending_upload(ino.0) {
-                    drop(lock.lock().await);
+            // Looked up *before* checking for a pending upload: release takes
+            // the handle out of the table only after registering (and locking)
+            // its marker, so checking in this order can't miss both.
+            let early_shared = if write && nd.uuid.is_empty() { inner.find_write_handle(ino.0) } else { None };
+            // A write to this same inode may still be uploading (from a
+            // release, or another handle's flush). Wait for it instead of
+            // racing ahead with a stale/empty file_id — for a write open that
+            // would mean no uuid to replace (a duplicate create, 409) and no
+            // content to append to (see `pending_uploads` doc comment on
+            // `Inner`).
+            if let Some(lock) = inner.pending_upload(ino.0) {
+                drop(lock.lock().await);
+            }
+            let nd = match inner.node(ino.0) {
+                Some(nd) => nd,
+                None => {
+                    reply.error(Errno::ENOENT);
+                    return;
                 }
-                let nd = match inner.node(ino.0) {
-                    Some(nd) => nd,
-                    None => {
-                        reply.error(Errno::ENOENT);
-                        return;
-                    }
-                };
+            };
+            if !write {
                 // The write that just finished (if any) may have failed to
                 // ever reach Drive — quota, a transient network/server
                 // error, a concurrent-create 409, anything (see
@@ -1113,7 +1272,18 @@ impl Filesystem for InxtFs {
                 reply.error(Errno::EROFS);
                 return;
             }
-            match make_write_handle(&inner, ino.0, &nd).await {
+            // A file another handle created that isn't on Drive yet (no uuid:
+            // it is still empty, or its creator hasn't closed it): share that
+            // handle's buffer instead of starting a second, independent one
+            // whose upload would race the first into a duplicate create (409).
+            if nd.uuid.is_empty()
+                && let Some(wh) = early_shared.or_else(|| inner.find_write_handle(ino.0))
+            {
+                let fh = inner.new_fh(Handle::Write(wh));
+                reply.opened(FileHandle(fh), FopenFlags::empty());
+                return;
+            }
+            match make_write_handle(&inner, ino.0, &nd, req_pid).await {
                 Ok(wh) => {
                     let fh = inner.new_fh(Handle::Write(Arc::new(wh)));
                     reply.opened(FileHandle(fh), FopenFlags::empty());
@@ -1242,9 +1412,40 @@ impl Filesystem for InxtFs {
         });
     }
 
-    fn flush(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _lo: LockOwner, reply: ReplyEmpty) {
-        // Uploads happen on release; flush is a no-op (may be called many times).
-        reply.ok();
+    fn flush(&self, req: &Request, _ino: INodeNo, fh: FileHandle, _lo: LockOwner, reply: ReplyEmpty) {
+        // Upload here rather than only on release: the writer's close() waits
+        // for flush (release is fire-and-forget), so this is what lets an
+        // upload error fail close() and a reopen see the new content.
+        //
+        // Flush runs on *every* close of any duplicate of the descriptor, so
+        // it uploads only when it can be the final one:
+        // - only for the process that opened the handle — children that
+        //   inherited it (`(cmd1; cmd2) > f`) would otherwise each re-upload
+        //   the whole file so far as they exit; release covers whatever they
+        //   wrote last;
+        // - not for a new file that is still empty — a shell redirect closes
+        //   its original descriptor (after dup2) before writing anything, and
+        //   that would create an empty entry first (which free plans reject).
+        //   Release creates it if it really stays empty.
+        let req_pid = tgid(req.pid());
+        let inner = self.inner.clone();
+        self.rt.spawn(async move {
+            let wh = match inner.get_handle(fh.0).as_deref() {
+                Some(Handle::Write(wh)) => Some(wh.clone()),
+                _ => None,
+            };
+            let wh = wh.filter(|wh| {
+                wh.opener_pid == req_pid
+                    && !(wh.size.load(Ordering::SeqCst) == 0 && wh.existing_uuid.lock().unwrap().is_none())
+            });
+            match wh {
+                Some(wh) => match inner.upload_if_dirty(&wh).await {
+                    Some(Err(e)) => reply.error(errno(&e)),
+                    _ => reply.ok(),
+                },
+                None => reply.ok(),
+            }
+        });
     }
 
     fn fsync(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: ReplyEmpty) {
@@ -1266,44 +1467,30 @@ impl Filesystem for InxtFs {
         self.rt.spawn(async move {
             let path = inner.path_of(ino.0);
             log(&format!("[RELEASE] {path}"));
-            if let Some(handle) = inner.take_handle(fh.0) {
-                if let Handle::Write(wh) = handle.as_ref() {
-                    let dirty = wh.dirty.load(Ordering::SeqCst);
-                    let size = wh.size.load(Ordering::SeqCst);
-                    if dirty {
-                        log(&format!("[UPLOAD] {path} ({size} bytes)"));
-                    }
-                    // Register (and hold) the pending-upload lock for the
-                    // duration of finalize_write, so a read-open racing in on
-                    // this inode (possible because the kernel lets this
-                    // release's caller's close() return before we finish
-                    // here) blocks on it instead of reading a stale file_id.
-                    let pending = dirty.then(|| inner.begin_pending_upload(ino.0));
-                    let _guard = match &pending {
-                        Some(lock) => Some(lock.lock().await),
-                        None => None,
-                    };
-                    let result = inner.finalize_write(wh.clone()).await;
-                    drop(_guard);
-                    if let Some(lock) = &pending {
-                        inner.end_pending_upload(ino.0, lock);
-                    }
-                    match result {
-                        Ok(_) if dirty => log(&format!("[UPLOAD] {path} done")),
-                        Ok(_) => {}
-                        Err(e) => {
-                            crate::serve::log::warn(&format!("[ERROR] upload {path} failed: {e:#}"))
-                        }
-                    }
-                }
+            // Registered before the handle leaves the table, so an open()
+            // landing in between still sees one or the other (shared handle,
+            // or the pending marker to wait on).
+            let marker = inner.begin_pending_upload(ino.0);
+            let guard = marker.lock().await;
+            if let Some(handle) = inner.take_handle(fh.0)
+                && let Handle::Write(wh) = handle.as_ref()
+            {
+                // Normally flush already uploaded; this catches writes that
+                // arrived after the last flush (or came from a process other
+                // than the opener, see `flush`), and a failed upload gets one
+                // more try. Holds the per-inode pending-upload lock, so an
+                // open() racing in waits instead of reading a stale file_id.
+                let _ = inner.upload_if_dirty_locked(wh).await;
             }
+            drop(guard);
+            inner.end_pending_upload(ino.0, &marker);
             reply.ok();
         });
     }
 
     fn create(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         _mode: u32,
@@ -1311,6 +1498,7 @@ impl Filesystem for InxtFs {
         _flags: i32,
         reply: ReplyCreate,
     ) {
+        let req_pid = tgid(req.pid());
         let inner = self.inner.clone();
         let name = name.to_string_lossy().into_owned();
         self.rt.spawn(async move {
@@ -1351,14 +1539,12 @@ impl Filesystem for InxtFs {
                 materialized: tokio::sync::Mutex::new(true), // brand-new: nothing to pull
                 dirty: AtomicBool::new(true),                // ensure an (empty) entry is made
                 size: AtomicU64::new(0),
-                parent_uuid: pnode.uuid.clone(),
-                plain: plain.clone(),
-                ftype: ftype.clone(),
                 bucket: creds.bucket().to_string(),
                 mnemonic: creds.mnemonic().to_string(),
                 net_user: creds.net_user().to_string(),
                 net_pass: creds.net_pass().to_string(),
                 existing_uuid: Mutex::new(None),
+                opener_pid: req_pid,
                 base_file_id: None,
                 base_bucket: creds.bucket().to_string(),
                 base_size: 0,
@@ -1438,12 +1624,9 @@ impl Filesystem for InxtFs {
                     return;
                 }
             };
-            inner.cache.invalidate(&pnode.uuid);
-            let uuid = created
-                .get("uuid")
-                .and_then(|x| x.as_str())
-                .unwrap_or_default()
-                .to_string();
+            let folder = tree::created_folder(&created, &name);
+            inner.cache.record_folder(&pnode.uuid, folder.clone());
+            let uuid = folder.uuid;
             let nd = NodeData {
                 uuid,
                 parent: parent.0,
@@ -1480,6 +1663,25 @@ impl Filesystem for InxtFs {
                 reply.error(Errno::EROFS);
                 return;
             }
+            // Settle the file first: wait out an upload still running for it
+            // (a close's release), and drop a file that never reached Drive
+            // (created, still open or never uploaded) locally — Drive doesn't
+            // know it, and its pending bytes must not be uploaded later.
+            let ino = inner.inodes.lock().unwrap().by_parent_name.get(&(parent.0, name.clone())).copied();
+            if let Some(ino) = ino {
+                let open_wh = inner.find_write_handle(ino);
+                if let Some(lock) = inner.pending_upload(ino) {
+                    drop(lock.lock().await);
+                }
+                if inner.node(ino).is_some_and(|n| n.kind == NodeKind::File && n.uuid.is_empty()) {
+                    if let Some(wh) = open_wh.or_else(|| inner.find_write_handle(ino)) {
+                        wh.dirty.store(false, Ordering::SeqCst);
+                    }
+                    inner.remove_node(ino);
+                    reply.ok();
+                    return;
+                }
+            }
             let creds = inner.creds();
             let api = DriveApi::for_credentials(&creds);
             let Some(f) = (match tree::find_file(&api, &creds.token, &pnode.uuid, &name, &inner.cache).await {
@@ -1500,6 +1702,7 @@ impl Filesystem for InxtFs {
             };
             match res {
                 Ok(_) => {
+                    inner.cache.record_gone(&f.uuid);
                     inner.cache.invalidate(&pnode.uuid);
                     // Look up the inode in its own statement so the mutex guard
                     // is dropped before `remove_node` re-locks it (non-reentrant).
@@ -1557,6 +1760,7 @@ impl Filesystem for InxtFs {
             };
             match res {
                 Ok(_) => {
+                    inner.cache.record_gone(&f.uuid);
                     inner.cache.invalidate(&pnode.uuid);
                     inner.cache.invalidate(&f.uuid);
                     // Own statement so the guard drops before `remove_node` re-locks.
@@ -1584,7 +1788,7 @@ impl Filesystem for InxtFs {
         name: &OsStr,
         newparent: INodeNo,
         newname: &OsStr,
-        _flags: RenameFlags,
+        flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
         let inner = self.inner.clone();
@@ -1608,6 +1812,37 @@ impl Filesystem for InxtFs {
                 reply.error(Errno::EROFS);
                 return;
             }
+            if !rename_flags_supported(flags) {
+                // Drive has no atomic swap (RENAME_EXCHANGE); other flags are
+                // unknown to us and are refused rather than ignored.
+                reply.error(Errno::EINVAL);
+                return;
+            }
+            // The source may have just been closed (its upload still running
+            // from release) or still be open with unsaved writes (a writer
+            // that closes on another thread, renaming right after): settle
+            // that first, or the rename can't find it on Drive, or its bytes
+            // land under the old name.
+            let src_ino = inner.inodes.lock().unwrap().by_parent_name.get(&(parent.0, name.clone())).copied();
+            if let Some(ino) = src_ino {
+                // Handle first, then the pending marker (see `open`).
+                let open_wh = inner.find_write_handle(ino);
+                if let Some(lock) = inner.pending_upload(ino) {
+                    drop(lock.lock().await);
+                }
+                if let Some(wh) = open_wh.or_else(|| inner.find_write_handle(ino))
+                    && let Some(Err(e)) = inner.upload_if_dirty(&wh).await
+                {
+                    reply.error(errno(&e));
+                    return;
+                }
+            }
+            // An upload still running for a target about to be replaced must
+            // land first, so it can't overwrite the rename's result.
+            let dst_ino = inner.inodes.lock().unwrap().by_parent_name.get(&(newparent.0, newname.clone())).copied();
+            if let Some(lock) = dst_ino.and_then(|ino| inner.pending_upload(ino)) {
+                drop(lock.lock().await);
+            }
             let creds = inner.creds();
             let api = DriveApi::for_credentials(&creds);
 
@@ -1619,12 +1854,11 @@ impl Filesystem for InxtFs {
                     return;
                 }
             };
-            let (uuid, is_folder, cur_name) = if let Some(f) = src_file {
-                let cur = f.display_name();
-                (f.uuid, false, cur)
+            let src_item = if let Some(f) = src_file {
+                tree::DriveItem::File(f)
             } else {
                 match tree::find_folder(&api, &creds.token, &pnode.uuid, &name, &inner.cache).await {
-                    Ok(Some(f)) => (f.uuid, true, f.plain_name),
+                    Ok(Some(f)) => tree::DriveItem::Folder(f),
                     Ok(None) => {
                         reply.error(Errno::ENOENT);
                         return;
@@ -1635,6 +1869,61 @@ impl Filesystem for InxtFs {
                     }
                 }
             };
+            let uuid = src_item.uuid().to_string();
+            let is_folder = src_item.is_folder();
+            let cur_name = src_item.name();
+            let same_place = parent.0 == newparent.0 && cur_name == newname;
+
+            // POSIX rename replaces an existing target — the write-temp-then-
+            // rename save every editor does. A file target is trashed first
+            // and put back if the rename then fails; a folder target is
+            // refused (Drive has no atomic replace for a tree).
+            let mut replaced: Option<tree::FileItem> = None;
+            if !same_place {
+                let dst_file = match tree::find_file(&api, &creds.token, &np.uuid, &newname, &inner.cache).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        reply.error(errno(&e));
+                        return;
+                    }
+                };
+                let dst_folder = match tree::find_folder(&api, &creds.token, &np.uuid, &newname, &inner.cache).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        reply.error(errno(&e));
+                        return;
+                    }
+                };
+                if dst_folder.is_some() {
+                    reply.error(if rename_noreplace(flags) {
+                        Errno::EEXIST
+                    } else if is_folder {
+                        Errno::ENOTEMPTY
+                    } else {
+                        Errno::EISDIR
+                    });
+                    return;
+                }
+                if let Some(d) = dst_file {
+                    if rename_noreplace(flags) {
+                        reply.error(Errno::EEXIST);
+                        return;
+                    }
+                    if is_folder {
+                        reply.error(Errno::ENOTDIR);
+                        return;
+                    }
+                    if let Err(e) = api
+                        .trash_items(&creds.token, json!([{ "uuid": d.uuid, "type": "file" }]))
+                        .await
+                    {
+                        reply.error(errno(&e));
+                        return;
+                    }
+                    inner.cache.record_gone(&d.uuid);
+                    replaced = Some(d);
+                }
+            }
 
             let res: Result<()> = async {
                 // Move to the new parent when it differs.
@@ -1642,8 +1931,16 @@ impl Filesystem for InxtFs {
                     if is_folder {
                         api.move_folder(&creds.token, &uuid, &np.uuid).await?;
                     } else {
-                        api.move_file(&creds.token, &uuid, &np.uuid).await?;
+                        // Only a move that keeps the name can collide with the
+                        // just-trashed target.
+                        tree::retry_while_name_held(replaced.is_some() && cur_name == newname, || {
+                            api.move_file(&creds.token, &uuid, &np.uuid)
+                        })
+                        .await?;
                     }
+                    // Recorded now, so a failing rename below doesn't leave an
+                    // older record showing it in the old folder.
+                    inner.cache.record_renamed(&np.uuid, &src_item, &cur_name);
                 }
                 // Rename when the final name differs.
                 if cur_name != newname {
@@ -1651,7 +1948,10 @@ impl Filesystem for InxtFs {
                         api.rename_folder(&creds.token, &uuid, &newname).await?;
                     } else {
                         let (plain, ftype) = split_name(&newname);
-                        api.rename_file(&creds.token, &uuid, &plain, &ftype).await?;
+                        tree::retry_while_name_held(replaced.is_some(), || {
+                            api.rename_file(&creds.token, &uuid, &plain, &ftype)
+                        })
+                        .await?;
                     }
                 }
                 Ok(())
@@ -1662,20 +1962,23 @@ impl Filesystem for InxtFs {
                 Ok(_) => {
                     // Drop stale inode mappings; the kernel will re-lookup.
                     inner.cache.invalidate(&pnode.uuid);
-                    inner.cache.invalidate(&np.uuid);
-                    let stale = inner
-                        .inodes
-                        .lock()
-                        .unwrap()
-                        .by_parent_name
-                        .get(&(parent.0, name.clone()))
-                        .copied();
-                    if let Some(ino) = stale {
-                        inner.remove_node(ino);
-                    }
+                    inner.cache.record_renamed(&np.uuid, &src_item, &newname);
+                    inner.move_node(parent.0, &name, newparent.0, &np.uuid, &newname);
                     reply.ok();
                 }
-                Err(e) => reply.error(errno(&e)),
+                Err(e) => {
+                    if let Some(d) = replaced {
+                        // Put the replaced target back where it was.
+                        match api.move_file(&creds.token, &d.uuid, &np.uuid).await {
+                            Ok(_) => inner.cache.record_file(&np.uuid, d),
+                            Err(r) => crate::serve::log::warn(&format!(
+                                "[RENAME] failed, and restoring the replaced '{newname}' from the trash also failed: {r:#}"
+                            )),
+                        }
+                    }
+                    inner.cache.invalidate(&pnode.uuid);
+                    reply.error(errno(&e))
+                }
             }
         });
     }
@@ -1689,7 +1992,7 @@ impl Filesystem for InxtFs {
 
 /// Build a write handle for an existing file: an empty temp file plus the base
 /// info needed to materialize current content lazily and to replace the entry.
-async fn make_write_handle(inner: &Inner, ino: u64, nd: &NodeData) -> Result<WriteHandle> {
+async fn make_write_handle(inner: &Inner, ino: u64, nd: &NodeData, opener_pid: u32) -> Result<WriteHandle> {
     let creds = inner.creds();
     let temp = temp_path(inner.config.spool_dir.as_deref());
     let file = tokio::fs::OpenOptions::new()
@@ -1716,14 +2019,12 @@ async fn make_write_handle(inner: &Inner, ino: u64, nd: &NodeData) -> Result<Wri
         materialized: tokio::sync::Mutex::new(false),
         dirty: AtomicBool::new(false),
         size: AtomicU64::new(nd.size),
-        parent_uuid: nd.parent_uuid.clone(),
-        plain: nd.plain_name.clone(),
-        ftype: nd.file_type.clone(),
         bucket: creds.bucket().to_string(),
         mnemonic: creds.mnemonic().to_string(),
         net_user: creds.net_user().to_string(),
         net_pass: creds.net_pass().to_string(),
         existing_uuid: Mutex::new(existing),
+        opener_pid,
         base_file_id: nd.file_id.clone(),
         base_bucket,
         base_size: nd.size,

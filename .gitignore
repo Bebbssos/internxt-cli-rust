@@ -2,7 +2,7 @@
 /target
 
 # Original Internxt node sources + node_modules (third-party, not redistributed here)
-/og
+/upstream
 
 # Local credentials / env (never committed; runtime path is ~/.internxt-cli)
 .env
@@ -13,5 +13,5 @@
 .DS_Store
 *.swp
 
-# Generated crypto reference vectors (non-deterministic; needs /og to regenerate)
+# Generated crypto reference vectors (non-deterministic; needs /upstream to regenerate)
 /scripts/ref-keys.json

@@ -1,14 +1,14 @@
 // Reference vectors for the workspace key-decryption crypto (PGP + Kyber512 + blake3).
-// Mirrors og/cli keys.service.ts hybridDecryptMessageWithPrivateKey (inverted to encrypt).
+// Mirrors upstream/cli keys.service.ts hybridDecryptMessageWithPrivateKey (inverted to encrypt).
 // Run from repo root: node scripts/ref-keys.js > scripts/ref-keys.json
-// Requires og/ fetched (uses og/node_modules openpgp, @dashlane kyber, hash-wasm, @internxt/lib).
+// Requires upstream/ fetched (uses upstream/node_modules openpgp, @dashlane kyber, hash-wasm, @internxt/lib).
 //
 // The Rust side (tests/keys_crypto.rs) reads the emitted JSON and must reproduce
 // each `expected` plaintext from the given private keys + encrypted blob.
 const path = require('node:path');
 const Module = require('node:module');
-// Resolve deps from og/node_modules regardless of cwd.
-Module.globalPaths.push(path.join(__dirname, '..', 'og', 'node_modules'));
+// Resolve deps from upstream/node_modules regardless of cwd.
+Module.globalPaths.push(path.join(__dirname, '..', 'upstream', 'node_modules'));
 
 const openpgp = require('openpgp');
 const kemBuilder = require('@dashlane/pqc-kem-kyber512-node').default;

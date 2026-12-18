@@ -1,4 +1,4 @@
-//! WebDAV XML response building. Mirrors og/cli XMLUtils output shape (DAV:
+//! WebDAV XML response building. Mirrors upstream/cli XMLUtils output shape (DAV:
 //! namespace prefix `D`). Hand-rolled string building — the responses are small
 //! and regular, so a full XML library isn't warranted.
 
@@ -22,7 +22,7 @@ pub fn escape(s: &str) -> String {
     out
 }
 
-/// `encodeURIComponent(uri)` but keep `/` unescaped — matches og
+/// `encodeURIComponent(uri)` but keep `/` unescaped — matches upstream
 /// `XMLUtils.encodeWebDavUri`.
 pub fn encode_href(uri: &str) -> String {
     let mut out = String::with_capacity(uri.len());
@@ -39,7 +39,7 @@ pub fn encode_href(uri: &str) -> String {
     out
 }
 
-/// RFC1123 GMT date, as og `formatDateForWebDav` (dayjs
+/// RFC1123 GMT date, as upstream `formatDateForWebDav` (dayjs
 /// `ddd, DD MMM YYYY HH:mm:ss [GMT]`). Falls back to epoch on parse failure.
 pub fn webdav_date(iso: &str) -> String {
     let dt = DateTime::parse_from_rfc3339(iso)
@@ -104,7 +104,7 @@ pub fn error(message: &str) -> String {
 }
 
 /// A fake `<D:prop><D:lockdiscovery>` document for a granted lock. The server
-/// doesn't actually enforce locks (mirrors og), it just hands out a token so
+/// doesn't actually enforce locks (mirrors upstream), it just hands out a token so
 /// clients that require LOCK before PUT keep working.
 pub fn lock_discovery(lock_token: &str, href: &str, depth: &str, timeout: &str) -> String {
     format!(

@@ -1,0 +1,53 @@
+name: Docker latest tag
+
+# Points `ghcr.io/<owner>/ixr:latest` at an already-pushed version image — a
+# registry-side re-tag, no rebuild. release.yml calls this after every stable
+# tag; run it by hand (Actions → Docker latest tag → Run workflow) to redo
+# just this step, e.g. after a registry hiccup, without re-running a release.
+#
+# No docker/setup-buildx-action: re-tagging needs no BuildKit, and that action
+# pulls its builder image from Docker Hub, which has refused GitHub runners
+# (auth errors / 429s) and failed the v0.3.2 release here. The runner's
+# preinstalled `docker buildx imagetools` talks to GHCR directly.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version to tag as latest (e.g. 0.3.2; a leading v is ignored)
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to tag as latest (e.g. 0.3.2; a leading v is ignored)
+        required: true
+        type: string
+
+permissions:
+  packages: write
+
+jobs:
+  tag-latest:
+    name: Tag latest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - env:
+          VERSION: ${{ inputs.version }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -eu
+          VERSION="${VERSION#v}"   # accept the tag name (v0.3.2) too
+          # Stable versions only: `latest` must never follow an rc/test build.
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "version '$VERSION' is not a stable X.Y.Z version" >&2
+            exit 1
+          fi
+          image="ghcr.io/${OWNER,,}/ixr"
+          docker buildx imagetools inspect "${image}:${VERSION}" >/dev/null
+          docker buildx imagetools create --tag "${image}:latest" "${image}:${VERSION}"

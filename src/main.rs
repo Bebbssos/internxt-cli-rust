@@ -14,6 +14,7 @@ mod nfs;
 mod output;
 mod paths;
 mod recents;
+mod retry;
 mod search;
 #[cfg(any(feature = "webdav", feature = "fuse", feature = "smb", feature = "nfs", feature = "sftp"))]
 mod serve;
@@ -774,10 +775,11 @@ struct UploadFileArgs {
     /// spooled to a temp file to learn its size.
     #[arg(short = 's', long)]
     size: Option<u64>,
-    /// Replace an existing file of the same name in the destination folder
-    /// instead of creating a second entry alongside it. Without this, Internxt
-    /// keeps both.
-    #[arg(short, long, default_value_t = false)]
+    /// Overwrite the file if a file with the same name already exists in the
+    /// destination folder, instead of adding a second file with the same name.
+    /// The existing entry keeps its uuid, except when the new content is empty
+    /// (an empty file can't replace content in place, so it is recreated).
+    #[arg(short = 'o', long, default_value_t = false)]
     overwrite: bool,
     #[command(flatten)]
     limit: upload_limit::UploadLimitArgs,
@@ -1735,8 +1737,6 @@ fn prompt(msg: &str) -> Result<String> {
     Ok(s.trim().to_string())
 }
 
-/// Resolve a required flag: use the given value, else prompt interactively
-/// (og's `CLIUtils.getValueFromFlag` fallback), else error in non-interactive mode.
 /// Fold a positional `[TARGET]` — a Drive path or a uuid — into the
 /// `(--id, --path)` pair every resolver takes.
 ///
@@ -1756,6 +1756,8 @@ fn target_or_flags<'a>(
     }
 }
 
+/// Resolve a required flag: use the given value, else prompt interactively
+/// (upstream's `CLIUtils.getValueFromFlag` fallback), else error in non-interactive mode.
 fn required_or_prompt(value: Option<String>, flag: &str, prompt_msg: &str) -> Result<String> {
     match value {
         Some(v) => Ok(v),
@@ -2100,15 +2102,25 @@ async fn main() {
         std::env::var("IXR_INTERNXT_CLIENT").unwrap_or_else(|_| "internxt-cli-rust".to_string()),
         std::env::var("IXR_INTERNXT_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
     );
+    // User-Agent on every request. Core defaults it to `<client>/<version>`
+    // (Internxt's Cloudflare WAF 403s requests that send none);
+    // IXR_USER_AGENT overrides it for ad-hoc use.
+    if let Ok(ua) = std::env::var("IXR_USER_AGENT")
+        && !ua.trim().is_empty()
+        && !internxt_core::config::set_user_agent(ua)
+    {
+        eprintln!("Warning: ignoring IXR_USER_AGENT: not a valid HTTP header value");
+    }
     let cli = Cli::parse();
     output::set_json(cli.json);
     output::set_non_interactive(cli.non_interactive);
     output::set_no_timeout(cli.no_timeout);
     if let Err(e) = run(cli).await {
+        let (message, code) = output::describe_fatal(&e);
         if output::is_json() {
-            output::emit_error(&format!("{e:#}"));
+            output::emit_error_with_code(&message, code);
         } else {
-            eprintln!("✕ Error: {e:#}");
+            eprintln!("✕ Error: {message}");
         }
         std::process::exit(1);
     }

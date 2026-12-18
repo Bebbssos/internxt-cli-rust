@@ -67,9 +67,91 @@ impl DriveItem {
     pub fn is_folder(&self) -> bool {
         matches!(self, DriveItem::Folder(_))
     }
+    /// The name a client sees: a folder's plainName, a file's display name.
+    #[allow(dead_code)] // not every backend combination uses it
+    pub fn name(&self) -> String {
+        match self {
+            DriveItem::File(f) => f.display_name(),
+            DriveItem::Folder(f) => f.plain_name.clone(),
+        }
+    }
+}
+
+/// Run a move/rename that takes over the name of an item this process just
+/// trashed (`name_freed`). Internxt applies the trash asynchronously, so the
+/// name can stay taken for a moment and the call answer 409 — retried here
+/// with a short backoff (~3.5 s in total). Without `name_freed` it runs once.
+pub async fn retry_while_name_held<T, F, Fut>(name_freed: bool, mut op: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    const DELAYS_MS: [u64; 4] = [250, 500, 1000, 2000];
+    let mut delays = DELAYS_MS.iter();
+    loop {
+        match op().await {
+            Err(e) if name_freed && internxt_core::api::api_status(&e) == Some(409) => match delays.next() {
+                Some(ms) => tokio::time::sleep(std::time::Duration::from_millis(*ms)).await,
+                None => return Err(e),
+            },
+            other => return other,
+        }
+    }
+}
+
+/// A folder from a `create_folder` response, falling back to `name` when the
+/// response (e.g. a workspace one) leaves `plainName` out.
+pub fn created_folder(v: &Value, name: &str) -> FolderItem {
+    let mut f = parse_folder(v);
+    if f.plain_name.is_empty() {
+        f.plain_name = name.to_string();
+    }
+    f
+}
+
+/// Split a display name into Drive's `plainName` + `type`, the same way every
+/// serve backend's `split_name` does (a dotfile keeps its whole name).
+pub fn split_display_name(name: &str) -> (String, String) {
+    let p = std::path::Path::new(name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+    if stem.is_empty() {
+        (name.to_string(), String::new())
+    } else {
+        (stem.to_string(), ext.to_string())
+    }
 }
 
 impl FileItem {
+    /// The entry a backend just wrote, built from what it wrote rather than
+    /// from the create/replace response (whose size/fileId/updatedAt may be
+    /// missing or predate the update). Only the uuid comes from the response.
+    pub fn written(
+        uuid: &str,
+        plain: &str,
+        ftype: &str,
+        size: u64,
+        file_id: &str,
+        bucket: &str,
+        updated_at: &str,
+    ) -> Self {
+        FileItem {
+            uuid: uuid.to_string(),
+            plain_name: plain.to_string(),
+            file_type: ftype.to_string(),
+            size,
+            bucket: bucket.to_string(),
+            file_id: (!file_id.is_empty()).then(|| file_id.to_string()),
+            updated_at: updated_at.to_string(),
+            // Unknown until the next listing; a caller holding the
+            // create/replace response can fill them in (WebDAV does, so its
+            // PUT `ETag` matches what PROPFIND later reports).
+            created_at: String::new(),
+            creation_time: String::new(),
+            modification_time: String::new(),
+        }
+    }
+
     /// Display name = plainName + ".ext" when a type is present.
     pub fn display_name(&self) -> String {
         if self.file_type.is_empty() {
@@ -135,22 +217,6 @@ pub(crate) fn parse_file(v: &Value) -> FileItem {
     }
 }
 
-/// Pull the item array from a listing page (personal `.folders`/`.files`,
-/// workspace `.result`), keeping only EXISTS entries.
-fn page_items(page: &Value, key: &str) -> Vec<Value> {
-    page.get(key)
-        .or_else(|| page.get("result"))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|item| {
-            let status = str_field(item, "status");
-            status.is_empty() || status == "EXISTS"
-        })
-        .collect()
-}
-
 /// `true` for a `//`/`//backups` sentinel uuid (see `paths`) — a virtual
 /// grouping has no files, and its subfolders come from
 /// `virtual_folder_children`, not a real API call. Also used by every serve
@@ -191,18 +257,23 @@ async fn virtual_folder_children(api: &DriveApi, token: &str, folder_uuid: &str)
 /// All EXISTS subfolders of a folder, following pagination, live (no cache
 /// read or write).
 async fn fetch_folders(api: &DriveApi, token: &str, folder_uuid: &str) -> Result<Vec<FolderItem>> {
-    let mut out = Vec::new();
-    let mut offset: u32 = 0;
-    loop {
-        let page = api.get_folder_subfolders(token, folder_uuid, offset).await?;
-        let items = page_items(&page, "folders");
-        let got = items.len() as u32;
-        out.extend(items.iter().map(parse_folder));
-        if got < 50 {
-            break;
-        }
-        offset += got;
-    }
+    let items = api.list_folder_subfolders(token, folder_uuid).await?;
+    Ok(items.iter().map(parse_folder).collect())
+}
+
+/// [`fetch_folders`] patched with this process's recent writes (see
+/// `FolderCache::apply_folders`).
+async fn fetch_folders_fresh(api: &DriveApi, token: &str, folder_uuid: &str, cache: &FolderCache) -> Result<Vec<FolderItem>> {
+    let mut out = fetch_folders(api, token, folder_uuid).await?;
+    cache.apply_folders(folder_uuid, &mut out);
+    Ok(out)
+}
+
+/// [`list_files`] patched with this process's recent writes (see
+/// `FolderCache::apply_files`).
+async fn list_files_fresh(api: &DriveApi, token: &str, folder_uuid: &str, cache: &FolderCache) -> Result<Vec<FileItem>> {
+    let mut out = list_files(api, token, folder_uuid).await?;
+    cache.apply_files(folder_uuid, &mut out);
     Ok(out)
 }
 
@@ -217,10 +288,11 @@ pub async fn list_folders(
     if let Some(res) = virtual_folder_children(api, token, folder_uuid).await {
         return res;
     }
-    if let Some(hit) = cache.get(folder_uuid) {
+    if let Some(mut hit) = cache.get(folder_uuid) {
+        cache.apply_folders(folder_uuid, &mut hit);
         return Ok(hit);
     }
-    let out = fetch_folders(api, token, folder_uuid).await?;
+    let out = fetch_folders_fresh(api, token, folder_uuid, cache).await?;
     cache.put(folder_uuid, out.clone());
     Ok(out)
 }
@@ -242,16 +314,17 @@ pub async fn find_folder(
     if let Some(res) = virtual_folder_children(api, token, parent_uuid).await {
         return Ok(res?.into_iter().find(|f| f.plain_name == name));
     }
-    if let Some(cached) = cache.get(parent_uuid) {
+    if let Some(mut cached) = cache.get(parent_uuid) {
+        cache.apply_folders(parent_uuid, &mut cached);
         if let Some(f) = cached.iter().find(|f| f.plain_name == name) {
             return Ok(Some(f.clone()));
         }
-        let fresh = fetch_folders(api, token, parent_uuid).await?;
+        let fresh = fetch_folders_fresh(api, token, parent_uuid, cache).await?;
         let found = fresh.iter().find(|f| f.plain_name == name).cloned();
         cache.put(parent_uuid, fresh);
         return Ok(found);
     }
-    let out = fetch_folders(api, token, parent_uuid).await?;
+    let out = fetch_folders_fresh(api, token, parent_uuid, cache).await?;
     let found = out.iter().find(|f| f.plain_name == name).cloned();
     cache.put(parent_uuid, out);
     Ok(found)
@@ -265,6 +338,7 @@ pub async fn find_folder(
 /// Explorer displays — the real case; a case-sensitive lookup against Drive's
 /// exact-cased `plainName` then spuriously 404s. Same cache/re-fetch-on-miss
 /// posture as `find_folder`.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the WinFSP backend only
 pub async fn find_folder_ci(
     api: &DriveApi,
     token: &str,
@@ -275,16 +349,17 @@ pub async fn find_folder_ci(
     if let Some(res) = virtual_folder_children(api, token, parent_uuid).await {
         return Ok(res?.into_iter().find(|f| f.plain_name.eq_ignore_ascii_case(name)));
     }
-    if let Some(cached) = cache.get(parent_uuid) {
+    if let Some(mut cached) = cache.get(parent_uuid) {
+        cache.apply_folders(parent_uuid, &mut cached);
         if let Some(f) = cached.iter().find(|f| f.plain_name.eq_ignore_ascii_case(name)) {
             return Ok(Some(f.clone()));
         }
-        let fresh = fetch_folders(api, token, parent_uuid).await?;
+        let fresh = fetch_folders_fresh(api, token, parent_uuid, cache).await?;
         let found = fresh.iter().find(|f| f.plain_name.eq_ignore_ascii_case(name)).cloned();
         cache.put(parent_uuid, fresh);
         return Ok(found);
     }
-    let out = fetch_folders(api, token, parent_uuid).await?;
+    let out = fetch_folders_fresh(api, token, parent_uuid, cache).await?;
     let found = out.iter().find(|f| f.plain_name.eq_ignore_ascii_case(name)).cloned();
     cache.put(parent_uuid, out);
     Ok(found)
@@ -296,19 +371,8 @@ pub async fn list_files(api: &DriveApi, token: &str, folder_uuid: &str) -> Resul
     if is_virtual(folder_uuid) {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
-    let mut offset: u32 = 0;
-    loop {
-        let page = api.get_folder_subfiles(token, folder_uuid, offset).await?;
-        let items = page_items(&page, "files");
-        let got = items.len() as u32;
-        out.extend(items.iter().map(parse_file));
-        if got < 50 {
-            break;
-        }
-        offset += got;
-    }
-    Ok(out)
+    let items = api.list_folder_subfiles(token, folder_uuid).await?;
+    Ok(items.iter().map(parse_file).collect())
 }
 
 /// All EXISTS subfiles of a folder, following pagination. Served from `cache`
@@ -328,10 +392,11 @@ pub async fn list_files_cached(
     if is_virtual(folder_uuid) {
         return Ok(Vec::new());
     }
-    if let Some(hit) = cache.get_files(folder_uuid) {
+    if let Some(mut hit) = cache.get_files(folder_uuid) {
+        cache.apply_files(folder_uuid, &mut hit);
         return Ok(hit);
     }
-    let out = list_files(api, token, folder_uuid).await?;
+    let out = list_files_fresh(api, token, folder_uuid, cache).await?;
     cache.put_files(folder_uuid, out.clone());
     Ok(out)
 }
@@ -351,16 +416,17 @@ pub async fn find_file(
     if is_virtual(parent_uuid) {
         return Ok(None);
     }
-    if let Some(cached) = cache.get_files(parent_uuid) {
+    if let Some(mut cached) = cache.get_files(parent_uuid) {
+        cache.apply_files(parent_uuid, &mut cached);
         if let Some(f) = cached.iter().find(|f| f.display_name() == name) {
             return Ok(Some(f.clone()));
         }
-        let fresh = list_files(api, token, parent_uuid).await?;
+        let fresh = list_files_fresh(api, token, parent_uuid, cache).await?;
         let found = fresh.iter().find(|f| f.display_name() == name).cloned();
         cache.put_files(parent_uuid, fresh);
         return Ok(found);
     }
-    let out = list_files(api, token, parent_uuid).await?;
+    let out = list_files_fresh(api, token, parent_uuid, cache).await?;
     let found = out.iter().find(|f| f.display_name() == name).cloned();
     cache.put_files(parent_uuid, out);
     Ok(found)
@@ -368,6 +434,7 @@ pub async fn find_file(
 
 /// Case-insensitive sibling of [`find_file`] — see [`find_folder_ci`] for why
 /// WinFSP needs this.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the WinFSP backend only
 pub async fn find_file_ci(
     api: &DriveApi,
     token: &str,
@@ -378,16 +445,17 @@ pub async fn find_file_ci(
     if is_virtual(parent_uuid) {
         return Ok(None);
     }
-    if let Some(cached) = cache.get_files(parent_uuid) {
+    if let Some(mut cached) = cache.get_files(parent_uuid) {
+        cache.apply_files(parent_uuid, &mut cached);
         if let Some(f) = cached.iter().find(|f| f.display_name().eq_ignore_ascii_case(name)) {
             return Ok(Some(f.clone()));
         }
-        let fresh = list_files(api, token, parent_uuid).await?;
+        let fresh = list_files_fresh(api, token, parent_uuid, cache).await?;
         let found = fresh.iter().find(|f| f.display_name().eq_ignore_ascii_case(name)).cloned();
         cache.put_files(parent_uuid, fresh);
         return Ok(found);
     }
-    let out = list_files(api, token, parent_uuid).await?;
+    let out = list_files_fresh(api, token, parent_uuid, cache).await?;
     let found = out.iter().find(|f| f.display_name().eq_ignore_ascii_case(name)).cloned();
     cache.put_files(parent_uuid, out);
     Ok(found)
@@ -419,6 +487,7 @@ pub async fn resolve_folder(
 
 /// Case-insensitive sibling of [`resolve_folder`] — see [`find_folder_ci`]
 /// for why WinFSP needs this.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the WinFSP backend only
 pub async fn resolve_folder_ci(
     api: &DriveApi,
     token: &str,

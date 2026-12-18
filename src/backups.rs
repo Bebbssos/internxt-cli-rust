@@ -3,7 +3,7 @@
 //!
 //! New — no official CLI equivalent (backups are a desktop-app-only feature
 //! there). The desktop app represents each backed-up device as a special
-//! Drive folder ("device as folder", see og/drive-desktop-linux's
+//! Drive folder ("device as folder", see upstream/drive-desktop-linux's
 //! `backup.service.ts` / `BackupService.getDevices`): the actual continuous
 //! watch-local-folders-and-upload daemon is out of scope for a CLI (no
 //! background-service model here), but device management and browsing what's

@@ -18,7 +18,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use futures_util::stream::{self, StreamExt};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::fmt::Write as _;
 
 use crate::auth;
@@ -167,38 +167,21 @@ async fn fetch_children(api: &DriveApi, token: &str, uuid: &str) -> Result<Vec<C
     Ok(rows)
 }
 
-/// Direct subfolders as `(name, uuid)`, paginated like every other listing.
+/// Direct subfolders as `(name, uuid)` (all pages; core's cursor listing
+/// already drops non-EXISTS items).
 async fn list_subfolders(api: &DriveApi, token: &str, uuid: &str) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
-    let mut offset = 0u32;
-    loop {
-        let page = api.get_folder_subfolders(token, uuid, offset).await?;
-        let items: Vec<&Value> = page
-            .get("folders")
-            .and_then(|f| f.as_array())
-            .map(|a| a.iter().collect())
-            .unwrap_or_default();
-        let got = items.len() as u32;
-        for it in items {
-            let status = it.get("status").and_then(|s| s.as_str()).unwrap_or("");
-            if !(status.is_empty() || status == "EXISTS") {
-                continue;
-            }
-            let uuid = it.get("uuid").and_then(|s| s.as_str()).unwrap_or("");
-            if uuid.is_empty() {
-                continue;
-            }
-            let name = it
-                .get("plainName")
-                .and_then(|s| s.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(uuid);
-            out.push((name.to_string(), uuid.to_string()));
+    for it in api.list_folder_subfolders(token, uuid).await? {
+        let uuid = it.get("uuid").and_then(|s| s.as_str()).unwrap_or("");
+        if uuid.is_empty() {
+            continue;
         }
-        if got < 50 {
-            break;
-        }
-        offset += got;
+        let name = it
+            .get("plainName")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(uuid);
+        out.push((name.to_string(), uuid.to_string()));
     }
     Ok(out)
 }

@@ -13,11 +13,11 @@ shortcut. Global `--json`. Full list: `internxt --help`.
 
 Roadmap: [TODO.md](TODO.md). Engine crate: [internxt-core](https://github.com/Bebbssos/internxt-core-rust).
 
-## Porting source — `./og`
+## Porting source — `./upstream`
 
-Original node sources live in `./og` (**git-ignored**; recreate with
-`./scripts/fetch-og-sources.sh`). Whenever porting a command or chasing a behavioral
-mismatch with the official CLI, read the matching og source and mirror it — don't
+Original node sources live in `./upstream` (**git-ignored**; recreate with
+`./scripts/fetch-upstream-sources.sh`). Whenever porting a command or chasing a behavioral
+mismatch with the official CLI, read the matching upstream source and mirror it — don't
 guess at endpoints, payloads, or crypto.
 
 ## Architecture
@@ -47,8 +47,10 @@ preserve when adding features: engine logic in core, UX/IO in cli.
 - **Workspaces are a separate context**, not just a filter: their own bucket, network
   credentials, and mnemonic. Switching workspace changes where drive calls and
   transfers route. `IXR_WORKSPACE_ID` sets the workspace for one invocation only
-  (mirrors og's docker `INXT_WORKSPACE_ID`, but scoped like `IXR_USER` — never
-  persisted, never touches what `workspaces use` left active).
+  (scoped like `IXR_USER` — never persisted, never touches what `workspaces use`
+  left active). Upstream removed workspaces entirely in 1.6.9 (along with its docker
+  `INXT_WORKSPACE_ID`), so this is now ixr-only, with no upstream source to mirror;
+  workspace listings still use offset endpoints Internxt has deprecated.
 - **Thumbnails are best-effort**, generated automatically after upload, silenceable via
   an env kill switch, and only visible through the folder-listing endpoint — the
   single-file metadata endpoint doesn't include them.
@@ -88,7 +90,7 @@ duplicated here.
 ## Conventions
 
 - Match the node CLI's observable behaviour so the two stay interchangeable. When
-  unsure, read `og/` and mirror it.
+  unsure, read `upstream/` and mirror it.
 - Keep transfers streaming — never read a whole file into memory.
 - Endpoints/constants live in the `internxt-core` crate's `config` module (its own
   repo), env-overridable.

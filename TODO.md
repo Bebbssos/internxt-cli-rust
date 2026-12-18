@@ -8,21 +8,22 @@ Remaining work for the Rust port. For what's **already** implemented, see
 
 ## Upstream baseline (what we ported from)
 
-Reference sources live in `./og` (git-ignored). Fetch them with
-`./scripts/fetch-og-sources.sh`. The port is based on these exact commits —
+Reference sources live in `./upstream` (git-ignored). Fetch them with
+`./scripts/fetch-upstream-sources.sh`. The port is based on these exact commits —
 diff upstream against them to find changes worth pulling in.
 
 | Package | Repo | Pinned commit | Tag / version | Commit date |
 |---|---|---|---|---|
-| cli | github.com/internxt/cli | `d977ab5e8ad176f572bd821e0c759219eae9522d` | v1.6.7 | 2026-07-13 |
-| inxt-js | github.com/internxt/inxt-js | `855ed28c492ada9048d730d3de727f0d1732f5c2` | v3.3.5 | 2026-07-13 |
-| lib | github.com/internxt/lib | `accd5890b22b0ab4719ef5f333545eb3eee4b5d2` | (master) v1.5.1 | 2026-07-09 |
-| sdk | github.com/internxt/sdk | `efc30f28b09bf491dc6afdcba10998190ca8afae` | v1.17.17 | 2026-07-16 |
+| cli | github.com/internxt/cli | `614d2433655ea07316e4f5306186770cbcfabd8c` | v1.6.13 | 2026-12-01 |
+| inxt-js | github.com/internxt/inxt-js | `d5e81255725f8f6a241279da86fd05aa54b59724` | v3.3.6 | 2026-11-13 |
+| lib | github.com/internxt/lib | `76bb055332765beb65cb7cb519c9900a516af5a0` | v1.5.2 | 2026-07-30 |
+| sdk | github.com/internxt/sdk | `1ef1cdd97e4226b1674af7e4864f0d9fc169d066` | v1.29.1 | 2026-11-24 |
 
-> Note: the **released** CLI (v1.6.5) actually runs older published deps —
-> `@internxt/inxt-js@3.2.2`, `@internxt/sdk@1.17.5`, `@internxt/lib@1.4.2`
-> (present in `og/node_modules`). The source repos above are slightly ahead.
-> Behaviour we ported matches the runtime versions; check both if something differs.
+> Note: every pin is a release tag. The sdk pin is v1.29.1, the version the
+> published cli 1.6.13 depends on (later cli commits bump it to 1.29.4, which
+> only changes auth registration fields and sharing). What changed from the previous baseline
+> (cli v1.6.7 / sdk v1.17.17) and how ixr followed is in
+> [docs/UPSTREAM-SYNC-1.6.13.md](docs/UPSTREAM-SYNC-1.6.13.md).
 
 ## Missing commands
 
@@ -38,7 +39,7 @@ diff upstream against them to find changes worth pulling in.
 ### Auth
 - SSO login drops the kyber private key (universal link never carries it; the
   refresh endpoint returns it still-encrypted, no password to decrypt). ecc-only
-  workspaces work; hybrid-Kyber workspaces need `login-legacy`. Matches og.
+  workspaces work; hybrid-Kyber workspaces need `login-legacy`. Matches upstream.
 - Login with generated PGP/Kyber keys (`/auth/cli/login/access`). We use
   `/auth/login/access` WITHOUT keys; fine for existing accounts (the server
   returns the stored keys), but registration / key-update paths are unsupported.
@@ -47,9 +48,9 @@ diff upstream against them to find changes worth pulling in.
 - ~~Thumbnail generation + upload (`ThumbnailService`).~~ **Done** — core `thumbnail`
   module (feature `thumbnails`, default-on) decodes/resizes/encodes a 300x300 PNG via
   the `image` crate and `POST /files/thumbnail`; wired into `upload-file` + `upload-folder`
-  (best-effort, never fails the upload). Only image sources (jpg/png/webp/gif/tiff), as in og.
-  PDF thumbnails still TODO (og also never generates them — its PDF set is unused).
-  Serve backends (WebDAV/FUSE/SMB/NFS/SFTP) also upload thumbnails on write (og only
+  (best-effort, never fails the upload). Only image sources (jpg/png/webp/gif/tiff), as in upstream.
+  PDF thumbnails still TODO (upstream also never generates them — its PDF set is unused).
+  Serve backends (WebDAV/FUSE/SMB/NFS/SFTP) also upload thumbnails on write (upstream only
   does WebDAV; the rest are our backends). `IXR_THUMBNAILS=0` disables everywhere.
 - Retry with backoff on transient failures (`uploadFileWithRetry`, MAX_RETRIES/DELAYS_MS).
 - Name-collision pre-flight on upload — **the `--overwrite` half is done**; the
@@ -79,10 +80,11 @@ diff upstream against them to find changes worth pulling in.
 - Multi-shard parallel download (we download shards sequentially).
 
 ### WebDAV
-- `COPY` and `PROPPATCH` return `501` (og also stubs COPY; PROPPATCH unimplemented).
-- `--timeout` is accepted but not wired to a request-timeout layer (og sets
+- `COPY` returns `501` (upstream also stubs it). `PROPPATCH` is answered like upstream: a
+  207 refusing every property (no custom property store).
+- `--timeout` is accepted but not wired to a request-timeout layer (upstream sets
   `server.requestTimeout`). Add a tower `TimeoutLayer` if needed.
-- No local drive cache / path→uuid database (og uses sqlite); every resolution walks
+- No local drive cache / path→uuid database (upstream uses sqlite); every resolution walks
   the folder tree. Fine for typical trees; could be slow for very large/deep folders.
 - ~~No thumbnail upload on PUT.~~ **Done** — PUT registers an image thumbnail like
   upload-file. A thumbnailable image is spooled to a temp file even in streaming mode
@@ -93,7 +95,7 @@ diff upstream against them to find changes worth pulling in.
   would avoid that (same math as the Download range item).
 - HTTPS lives behind the `webdav-tls` feature (rustls + rcgen self-signed / custom cert).
 
-### FUSE mount (`mount`, beyond og — no official equivalent)
+### FUSE mount (`mount`, beyond upstream — no official equivalent)
 - Writes buffer the whole file to a temp file and upload on `release` (Internxt has no
   partial update). `fsync` does **not** upload — a crash before `release` loses buffered
   writes. Could upload-on-fsync for durability at a re-upload cost.
@@ -108,7 +110,7 @@ diff upstream against them to find changes worth pulling in.
   only verified against `winfsp_wrs`'s API surface by reading its source; a real Windows +
   WinFsp run is the first real test.
 
-### SMB/CIFS (`serve smb`, beyond og — no official equivalent, experimental, feature default-off)
+### SMB/CIFS (`serve smb`, beyond upstream — no official equivalent, experimental, feature default-off)
 - Shares the whole-file write + streaming/ranged read model with FUSE; RMW of a large file
   materializes then re-uploads; no partial update.
 - Built on `smb-server`, pulled as a **git dependency** on a fork
@@ -165,6 +167,6 @@ a mechanical change:
 - `sync up|down` and `compare folder` take a local *and* a remote side at once;
   a bare positional reads ambiguously there, so they may be better left as-is.
 
-## Beyond-og feature ideas (not in the official CLI)
+## Beyond-upstream feature ideas (not in the official CLI)
 
 - sync-down `--delete=trash` → OS trash (needs a cross-platform trash lib; currently errors).

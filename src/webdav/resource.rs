@@ -85,7 +85,7 @@ impl Resource {
     }
 }
 
-/// Resolve a full resource to a file or folder. Mirrors og
+/// Resolve a full resource to a file or folder. Mirrors upstream
 /// `WebDavUtils.getDriveItemFromResource`: trailing-slash paths must be folders;
 /// otherwise a file is tried first, then a folder.
 pub async fn resolve_item(

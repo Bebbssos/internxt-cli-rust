@@ -131,26 +131,16 @@ async fn find_existing_files(
             .await
             .with_context(|| format!("checking for existing files in folder {folder}"))?;
         for record in &existing {
+            // Same rule as `find_overwrite_target`: never replace a trashed entry.
+            if !record.is_live() {
+                continue;
+            }
             if let Some((name, file_type)) = existing_file_key(record) {
                 found.insert((folder.clone(), name, file_type), record.uuid.clone());
             }
         }
     }
     Ok(found)
-}
-
-/// Single-name flavour of [`find_existing_files`] — the `upload file` case.
-/// Mirrors og `DriveFileService.findExistentFile`.
-async fn find_existing_file(
-    api: &DriveApi,
-    token: &str,
-    folder_uuid: &str,
-    stem: &str,
-    file_type: &str,
-) -> Result<Option<String>> {
-    let key = (folder_uuid.to_string(), stem.to_string(), file_type.to_string());
-    let found = find_existing_files(api, token, std::slice::from_ref(&key)).await?;
-    Ok(found.get(&key).cloned())
 }
 
 /// Upload a local file to Internxt Drive (streaming; single-part or multipart).
@@ -204,16 +194,8 @@ pub async fn upload_file(
     limit.check(size)?;
 
     let (stem, file_type) = derive_name_parts(name, path)?;
-
-    // Pre-flight before a single byte is uploaded, like og's upload-file: if the
-    // lookup fails we've wasted nothing, and knowing the target up front means
-    // the bytes can go straight into a replace instead of a second entry.
-    let replace_uuid = if overwrite {
-        let api = DriveApi::for_credentials(&creds);
-        find_existing_file(&api, &creds.token, &folder_uuid, &stem, &file_type).await?
-    } else {
-        None
-    };
+    // Looked up before the network upload, like upstream, so a lookup failure costs nothing.
+    let existing = find_overwrite_target(&creds, &folder_uuid, &stem, &file_type, overwrite).await?;
 
     let mut file_id = String::new();
 
@@ -221,13 +203,13 @@ pub async fn upload_file(
         let net = crate::net_client::network_api(creds.net_user(), creds.net_pass());
         crate::output::status("Preparing network...");
         let pb = crate::output::progress_bar(size, "Uploading");
-        file_id = upload_file_to_network(
-            &net,
-            creds.bucket(),
-            creds.mnemonic(),
-            path,
-            size,
-            Some(crate::output::bar_sink(&pb)),
+        let sink = crate::output::CountingSink::new(&pb);
+        file_id = crate::retry::retry_transient(
+            || upload_file_to_network(&net, creds.bucket(), creds.mnemonic(), path, size, Some(sink.attempt())),
+            |n, e| {
+                sink.rewind();
+                pb.println(format!("Upload failed, retrying (attempt {}): {e:#}", n + 1));
+            },
         )
         .await?;
         pb.finish_and_clear();
@@ -245,19 +227,44 @@ pub async fn upload_file(
         &file_id,
         &creation,
         &modification,
-        replace_uuid.as_deref(),
+        existing.as_ref(),
+        overwrite,
     )
     .await?;
 
     try_upload_thumbnail(&creds, &drive_file.uuid, &file_type, path, size).await;
 
-    emit_upload_success(&creds, &drive_file, replace_uuid.is_some());
+    emit_upload_success(&creds, &drive_file, existing.is_some());
     Ok(())
+}
+
+/// With `--overwrite`, the live file named `stem.file_type` already in
+/// `folder_uuid`, if any (upstream `DriveFileService.findExistentFile`, via
+/// `POST /folders/content/{uuid}/files/existence`). `None` without the flag.
+async fn find_overwrite_target(
+    creds: &internxt_core::models::Credentials,
+    folder_uuid: &str,
+    stem: &str,
+    file_type: &str,
+    overwrite: bool,
+) -> Result<Option<DriveFileData>> {
+    if !overwrite {
+        return Ok(None);
+    }
+    let api = DriveApi::for_credentials(creds);
+    let found = api
+        .check_duplicate_files(&creds.token, folder_uuid, &[(stem, file_type)])
+        .await?;
+    Ok(found.into_iter().find(|f| {
+        f.is_live()
+            && f.plain_name.as_deref() == Some(stem)
+            && f.file_type.as_deref().unwrap_or("") == file_type
+    }))
 }
 
 /// Best-effort thumbnail: generate + upload a preview for thumbnailable images.
 /// Failures are logged and swallowed — a thumbnail must never fail the upload
-/// (mirrors og's `tryUploadThumbnail`).
+/// (mirrors upstream's `tryUploadThumbnail`).
 async fn try_upload_thumbnail(
     creds: &internxt_core::models::Credentials,
     file_uuid: &str,
@@ -302,15 +309,7 @@ async fn upload_from_stdin(
 ) -> Result<()> {
     let name = name.ok_or_else(|| anyhow!("--name <NAME> is required with --stdin"))?;
     let (stem, file_type) = derive_name_parts(Some(name), Path::new(name))?;
-
-    // Same pre-flight as the --file path: before stdin is touched, so nothing is
-    // consumed if the lookup fails.
-    let replace_uuid = if overwrite {
-        let api = DriveApi::for_credentials(creds);
-        find_existing_file(&api, &creds.token, folder_uuid, &stem, &file_type).await?
-    } else {
-        None
-    };
+    let existing = find_overwrite_target(creds, folder_uuid, &stem, &file_type, overwrite).await?;
 
     let net = crate::net_client::network_api(creds.net_user(), creds.net_pass());
 
@@ -376,23 +375,19 @@ async fn upload_from_stdin(
         &file_id,
         &now,
         &now,
-        replace_uuid.as_deref(),
+        existing.as_ref(),
+        overwrite,
     )
     .await?;
-    emit_upload_success(creds, &drive_file, replace_uuid.is_some());
+    emit_upload_success(creds, &drive_file, existing.is_some());
     Ok(())
 }
 
-/// Create the drive file entry — or, when `replace_uuid` names an entry the
-/// `--overwrite` pre-flight found, swap the freshly uploaded bytes into it
-/// instead of adding a second entry with the same name. Shared by both upload
-/// paths; the caller handles any thumbnail and emits the success line.
-///
-/// `replace_file_or_recreate` (not the bare `replace_file`) because truncating
-/// to zero bytes has no network object to point at and `PUT /files/{uuid}`
-/// rejects an empty `fileId` — the same reason every serve backend calls it.
-/// Note that path does *not* preserve the uuid, so the returned record is the
-/// authority on where the file ended up.
+/// Create the drive file entry, or with `replace` point that existing entry at
+/// the new content (`PUT /files/{uuid}`, upstream `replaceFile`; an empty replacement
+/// is trashed and recreated, since an entry can't hold an empty fileId). Shared
+/// by both upload paths; the caller handles any thumbnail and emits the
+/// success line.
 #[allow(clippy::too_many_arguments)]
 async fn finish_file_entry(
     creds: &internxt_core::models::Credentials,
@@ -403,14 +398,15 @@ async fn finish_file_entry(
     file_id: &str,
     creation: &str,
     modification: &str,
-    replace_uuid: Option<&str>,
+    replace: Option<&DriveFileData>,
+    overwrite_requested: bool,
 ) -> Result<internxt_core::models::DriveFileData> {
     let api = DriveApi::for_credentials(creds);
-    let drive_file = match replace_uuid {
-        Some(uuid) => {
-            api.replace_file_or_recreate(
+    if let Some(old) = replace {
+        return api
+            .replace_file_or_recreate(
                 &creds.token,
-                uuid,
+                &old.uuid,
                 file_id,
                 size,
                 stem,
@@ -420,23 +416,46 @@ async fn finish_file_entry(
                 creation,
                 modification,
             )
-            .await?
-        }
-        None => {
-            api.create_file_entry(
-                &creds.token,
-                stem,
-                file_type,
-                size,
-                folder_uuid,
-                file_id,
-                creds.bucket(),
-                creation,
-                modification,
-            )
-            .await?
-        }
-    };
+            .await;
+    }
+    let drive_file = api
+        .create_file_entry(
+            &creds.token,
+            stem,
+            file_type,
+            size,
+            folder_uuid,
+            file_id,
+            creds.bucket(),
+            creation,
+            modification,
+        )
+        .await
+        .map_err(|e| {
+            let exists = e
+                .chain()
+                .filter_map(|c| c.downcast_ref::<internxt_core::ApiError>())
+                .any(|a| a.status_code() == 409);
+            let name = if file_type.is_empty() {
+                stem.to_string()
+            } else {
+                format!("{stem}.{file_type}")
+            };
+            if exists && !overwrite_requested {
+                e.context(format!(
+                    "a file named {name} already exists there; pass --overwrite to replace it"
+                ))
+            } else if exists {
+                // --overwrite found no live exact-name match (e.g. a name that
+                // differs only in case), yet the API still reports a clash.
+                e.context(format!(
+                    "a file named like {name} already exists there but could not be matched \
+                     for --overwrite (names must match exactly)"
+                ))
+            } else {
+                e
+            }
+        })?;
     Ok(drive_file)
 }
 
@@ -469,7 +488,7 @@ fn emit_upload_success(
         .workspace_id()
         .map(|id| format!("?workspaceid={id}"))
         .unwrap_or_default();
-    // og says "overwritten" rather than "uploaded" when --overwrite replaced an
+    // upstream says "overwritten" rather than "uploaded" when --overwrite replaced an
     // existing entry; `overwritten` in the JSON is the machine-readable half.
     let verb = if overwritten { "overwritten" } else { "uploaded" };
     crate::output::emit(
@@ -774,6 +793,72 @@ fn scan_dir(
     0
 }
 
+/// `create_file_entry`, retrying transient failures. A gateway error can hide
+/// a create that did go through, in which case the retry answers 409 "already
+/// exists". That 409 only counts as success when the folder really holds an
+/// entry for the network file just uploaded (same `fileId`) — the name may
+/// just as well belong to a file that was there before (`upload folder`
+/// merges into existing folders), which stays a failure.
+#[allow(clippy::too_many_arguments)]
+async fn create_entry_retrying(
+    api: &DriveApi,
+    token: &str,
+    plain: &str,
+    file_type: &str,
+    size: u64,
+    parent_uuid: &str,
+    file_id: &str,
+    bucket: &str,
+    creation: &str,
+    modification: &str,
+    mut on_retry: impl FnMut(usize, &anyhow::Error),
+) -> Result<internxt_core::models::DriveFileData> {
+    let retried = std::sync::atomic::AtomicBool::new(false);
+    let res = crate::retry::retry_transient(
+        || async {
+            match api
+                .create_file_entry(
+                    token, plain, file_type, size, parent_uuid, file_id, bucket, creation, modification,
+                )
+                .await
+            {
+                Ok(d) => Ok(d),
+                Err(e)
+                    if retried.load(Ordering::SeqCst)
+                        && !file_id.is_empty()
+                        && internxt_core::api::api_status(&e) == Some(409) =>
+                {
+                    match find_entry_by_file_id(api, token, parent_uuid, file_id).await {
+                        Some(d) => Ok(d),
+                        None => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        },
+        |n, e| {
+            retried.store(true, Ordering::SeqCst);
+            on_retry(n, e);
+        },
+    )
+    .await?;
+    Ok(res)
+}
+
+/// The entry in `parent_uuid` whose network file is `file_id`, if any.
+async fn find_entry_by_file_id(
+    api: &DriveApi,
+    token: &str,
+    parent_uuid: &str,
+    file_id: &str,
+) -> Option<internxt_core::models::DriveFileData> {
+    let files = api.list_folder_subfiles(token, parent_uuid).await.ok()?;
+    files
+        .into_iter()
+        .find(|f| f.get("fileId").and_then(|v| v.as_str()) == Some(file_id))
+        .and_then(|f| serde_json::from_value(f).ok())
+}
+
 /// Network-upload + create-entry for a single scanned file. `replace_uuid` is
 /// the entry the batched `--overwrite` pre-flight matched this file to, if any:
 /// present, the bytes replace it in place instead of creating a second entry.
@@ -797,13 +882,13 @@ async fn upload_one_file(
 
     let mut file_id = String::new();
     if size > 0 {
-        file_id = upload_file_to_network(
-            net,
-            bucket,
-            mnemonic,
-            &file.abs,
-            size,
-            Some(crate::output::bar_sink(pb)),
+        let sink = crate::output::CountingSink::new(pb);
+        file_id = crate::retry::retry_transient(
+            || upload_file_to_network(net, bucket, mnemonic, &file.abs, size, Some(sink.attempt())),
+            |n, e| {
+                sink.rewind();
+                pb.println(format!("Retrying upload of {} (attempt {}): {e:#}", file.name, n + 1));
+            },
         )
         .await?;
     }
@@ -827,7 +912,8 @@ async fn upload_one_file(
             .await?
         }
         None => {
-            api.create_file_entry(
+            create_entry_retrying(
+                api,
                 token,
                 &file.name,
                 &file_type,
@@ -837,6 +923,7 @@ async fn upload_one_file(
                 bucket,
                 &creation,
                 &modification,
+                |n, e| pb.println(format!("Retrying {} (attempt {}): {e:#}", file.name, n + 1)),
             )
             .await?
         }
@@ -947,6 +1034,8 @@ pub async fn upload_folder(
                 ));
                 failed.lock().unwrap().push((f.rel.display().to_string(), msg.to_string()));
             }
+            // Every later request would be refused the same way: stop now.
+            Err(e) if crate::output::is_version_unsupported(&e) => return Err(e),
             Err(e) => {
                 let reason = format!("{e:#}");
                 crate::output::status(&format!(
@@ -958,7 +1047,7 @@ pub async fn upload_folder(
             }
         }
     }
-    // Mitigates upstream PB-1446 (folder not immediately consistent after creation).
+    // Mitigates Internxt backend issue PB-1446 (folder not immediately consistent after creation).
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
     // 2. Resolve every file's destination folder up front. This used to happen
@@ -967,6 +1056,15 @@ pub async fn upload_folder(
     //    so it can ask about a whole folder's worth of names in one request.
     let total_files = files.len();
     let mut ready: Vec<(ScanNode, String)> = Vec::with_capacity(total_files);
+    // First version refusal from any file upload: stops scheduling more and is
+    // returned instead of the per-file summary (upstream aborts the batch too).
+    let refused: Arc<std::sync::Mutex<Option<anyhow::Error>>> = Arc::new(std::sync::Mutex::new(None));
+    // Every spawned upload, so the first refusal can cancel the ones in flight
+    // instead of letting each finish a network upload whose Drive entry would
+    // be refused too.
+    let in_flight: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
     for file in files {
         let parent_uuid = match parent_key(&file.rel) {
             None => dest.clone(),
@@ -1013,6 +1111,10 @@ pub async fn upload_folder(
             .cloned();
         let replacing = replace_uuid.is_some();
         let permit = sem.clone().acquire_owned().await.unwrap();
+        // A refusal may have landed while waiting for the permit.
+        if refused.lock().unwrap().is_some() {
+            break;
+        }
         let net = net.clone();
         let api = DriveApi::for_credentials(&creds);
         let token = creds.token.clone();
@@ -1022,7 +1124,9 @@ pub async fn upload_folder(
         let overwritten = overwritten.clone();
         let pb = pb.clone();
         let failed = failed.clone();
-        handles.push(tokio::spawn(async move {
+        let refused_task = refused.clone();
+        let in_flight_task = in_flight.clone();
+        let handle = tokio::spawn(async move {
             let _permit = permit;
             match upload_one_file(
                 &net,
@@ -1047,17 +1151,33 @@ pub async fn upload_folder(
                         pb.println(format!("Uploaded {}", file.name));
                     }
                 }
+                Err(e) if crate::output::is_version_unsupported(&e) => {
+                    refused_task.lock().unwrap().get_or_insert(e);
+                    for h in in_flight_task.lock().unwrap().iter() {
+                        h.abort();
+                    }
+                }
                 Err(e) => {
                     pb.println(format!("Failed to upload {}: {e}", file.name));
                     failed.lock().unwrap().push((file.rel.display().to_string(), format!("{e:#}")));
                 }
             }
-        }));
+        });
+        in_flight.lock().unwrap().push(handle.abort_handle());
+        // Close the window between the check above and this push.
+        if refused.lock().unwrap().is_some() {
+            handle.abort();
+        }
+        handles.push(handle);
     }
     for h in handles {
+        // An aborted upload (cancelled by a refusal) just ends here.
         let _ = h.await;
     }
     pb.finish_and_clear();
+    if let Some(e) = refused.lock().unwrap().take() {
+        return Err(e);
+    }
 
     let root_name = root
         .file_name()

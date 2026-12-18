@@ -69,6 +69,14 @@ pub(crate) async fn fetch_backup_devices(api: &DriveApi, token: &str) -> Result<
     Ok(resp.as_array().cloned().unwrap_or_default())
 }
 
+/// `true` when `err` is the backup endpoint's refusal for a plan without
+/// backups (HTTP 400 "Backups is not enabled for this user").
+fn backups_not_enabled(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|c| c.downcast_ref::<internxt_core::ApiError>())
+        .any(|e| e.status_code() == 400 && e.body().contains("Backups is not enabled"))
+}
+
 /// Resolve a user-supplied device (uuid or name) against `devices`. Exact
 /// uuid match wins; otherwise a case-insensitive exact match on `plainName`
 /// (erroring on ambiguity).
@@ -111,35 +119,11 @@ async fn list_children(
     folder_uuid: &str,
     folders: bool,
 ) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
-    let mut offset: u32 = 0;
-    loop {
-        let page = if folders {
-            api.get_folder_subfolders(token, folder_uuid, offset).await?
-        } else {
-            api.get_folder_subfiles(token, folder_uuid, offset).await?
-        };
-        let key = if folders { "folders" } else { "files" };
-        // Personal endpoints return `.folders`/`.files`; workspace ones `.result`.
-        let arr = page
-            .get(key)
-            .or_else(|| page.get("result"))
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let got = arr.len() as u32;
-        for item in arr {
-            let status = str_field(&item, "status");
-            if status.is_empty() || status == "EXISTS" {
-                out.push(item);
-            }
-        }
-        if got < 50 {
-            break;
-        }
-        offset += got;
+    if folders {
+        api.list_folder_subfolders(token, folder_uuid).await
+    } else {
+        api.list_folder_subfiles(token, folder_uuid).await
     }
-    Ok(out)
 }
 
 /// A path resolved to a concrete Drive item.
@@ -528,7 +512,14 @@ async fn backups_relative_path(api: &DriveApi, token: &str, anc: &Value) -> Resu
         return Ok(None);
     }
     let arr = anc.as_array().cloned().unwrap_or_default();
-    let devices = fetch_backup_devices(api, token).await?;
+    let devices = match fetch_backup_devices(api, token).await {
+        Ok(d) => d,
+        // Plans without backups (e.g. Free) answer 400 "Backups is not enabled
+        // for this user": no device can be in the chain, so this is an
+        // ordinary drive path, not a failed lookup.
+        Err(e) if backups_not_enabled(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let Some(idx) = arr.iter().position(|e| {
         let uuid = str_field(e, "uuid");
         devices.iter().any(|d| str_field(d, "uuid") == uuid)

@@ -24,6 +24,54 @@ pub fn bar_sink(pb: &ProgressBar) -> Arc<dyn internxt_core::ProgressSink> {
     Arc::new(BarSink(pb.clone()))
 }
 
+/// Progress for a transfer that may be retried: each attempt reports through
+/// its own sink ([`Self::attempt`]), and [`Self::rewind`] takes everything the
+/// current attempt reported back off the shared bar and cuts that attempt
+/// off, so progress a cancelled multipart task reports late can't leak in.
+pub struct CountingSink {
+    pb: ProgressBar,
+    current: std::sync::Mutex<Option<Arc<AttemptSink>>>,
+}
+
+pub struct AttemptSink {
+    pb: ProgressBar,
+    /// (still counting, bytes reported)
+    state: std::sync::Mutex<(bool, u64)>,
+}
+
+impl CountingSink {
+    pub fn new(pb: &ProgressBar) -> Arc<Self> {
+        Arc::new(CountingSink { pb: pb.clone(), current: std::sync::Mutex::new(None) })
+    }
+
+    /// A fresh sink for the next attempt.
+    pub fn attempt(&self) -> Arc<dyn internxt_core::ProgressSink> {
+        let s = Arc::new(AttemptSink { pb: self.pb.clone(), state: std::sync::Mutex::new((true, 0)) });
+        *self.current.lock().unwrap() = Some(s.clone());
+        s
+    }
+
+    /// Remove everything the current attempt reported from the bar.
+    pub fn rewind(&self) {
+        if let Some(s) = self.current.lock().unwrap().take() {
+            let mut st = s.state.lock().unwrap();
+            st.0 = false;
+            self.pb.dec(st.1);
+            st.1 = 0;
+        }
+    }
+}
+
+impl internxt_core::ProgressSink for AttemptSink {
+    fn inc(&self, bytes: u64) {
+        let mut st = self.state.lock().unwrap();
+        if st.0 {
+            st.1 += bytes;
+            self.pb.inc(bytes);
+        }
+    }
+}
+
 static JSON: AtomicBool = AtomicBool::new(false);
 static NON_INTERACTIVE: AtomicBool = AtomicBool::new(false);
 static NO_TIMEOUT: AtomicBool = AtomicBool::new(false);
@@ -102,11 +150,70 @@ pub fn progress_bar(total: u64, verb: &str) -> ProgressBar {
     pb
 }
 
-/// Terminal error output as a JSON object (used by main's error handler).
-pub fn emit_error(message: &str) {
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({ "success": false, "message": message }))
-            .unwrap_or_default()
-    );
+/// Terminal error output as a JSON object (used by main's error handler), with
+/// an optional machine-readable `code` (upstream adds `code: "CLIENT_VERSION_UNSUPPORTED"`
+/// to its JSON errors).
+pub fn emit_error_with_code(message: &str, code: Option<&str>) {
+    let mut v = serde_json::json!({ "success": false, "message": message });
+    if let Some(code) = code {
+        v["code"] = serde_json::Value::from(code);
+    }
+    println!("{}", serde_json::to_string(&v).unwrap_or_default());
+}
+
+/// Whether `err` is Internxt refusing this client's version
+/// (`errorCode: CLIENT_VERSION_UNSUPPORTED`). Retrying cannot help, and the
+/// session is still valid, so callers stop instead of retrying and never treat
+/// it as a credentials problem.
+pub fn is_version_unsupported(err: &anyhow::Error) -> bool {
+    internxt_core::error::is_client_version_unsupported(err)
+}
+
+/// The message and JSON `code` for a command's fatal error. A version refusal
+/// gets an explanation instead of the raw HTTP error (upstream
+/// `ClientVersionUnsupportedError`).
+pub fn describe_fatal(err: &anyhow::Error) -> (String, Option<&'static str>) {
+    if !is_version_unsupported(err) {
+        return (format!("{err:#}"), None);
+    }
+    let detail = err
+        .chain()
+        .filter_map(|e| e.downcast_ref::<internxt_core::ApiError>())
+        .find_map(|e| e.detail().map(str::to_string));
+    let mut msg = String::from("Internxt no longer accepts this client version.");
+    if let Some(d) = detail {
+        msg.push_str(&format!(" [{d}]"));
+    }
+    msg.push_str(&format!(
+        " Installed: ixr {}. Update with `ixr update` and try again; your login is kept.",
+        env!("CARGO_PKG_VERSION")
+    ));
+    (msg, Some(internxt_core::error::CLIENT_VERSION_UNSUPPORTED))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::describe_fatal;
+    use internxt_core::ApiError;
+
+    #[test]
+    fn version_refusal_gets_explained_and_coded() {
+        let e = anyhow::Error::new(ApiError::new(
+            "getFolderMeta",
+            http::StatusCode::FORBIDDEN,
+            r#"{"message":"Please update","errorCode":"CLIENT_VERSION_UNSUPPORTED"}"#,
+        ));
+        let (msg, code) = describe_fatal(&e);
+        assert_eq!(code, Some("CLIENT_VERSION_UNSUPPORTED"));
+        assert!(msg.contains("no longer accepts this client version"), "{msg}");
+        assert!(msg.contains("[Please update]"), "{msg}");
+        assert!(msg.contains("your login is kept"), "{msg}");
+    }
+
+    #[test]
+    fn other_errors_print_as_before() {
+        let (msg, code) = describe_fatal(&anyhow::anyhow!("File not found: x").context("upload"));
+        assert_eq!(code, None);
+        assert_eq!(msg, "upload: File not found: x");
+    }
 }

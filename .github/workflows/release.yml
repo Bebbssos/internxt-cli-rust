@@ -301,25 +301,13 @@ jobs:
   docker-latest:
     name: Docker image (latest tag)
     needs: [docker, gh-release]
-    runs-on: ubuntu-latest
     # `latest` only follows stable tags — a pushed rc/test tag must not
-    # clobber it.
+    # clobber it. Also runnable on its own (workflow_dispatch) for redoing
+    # just this step.
     if: ${{ !contains(github.ref_name, '-') }}
-    steps:
-      - id: v
-        run: |
-          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          echo "owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      # Points a new tag at the already-pushed version manifest — no rebuild.
-      - run: |
-          image="ghcr.io/${{ steps.v.outputs.owner }}/ixr"
-          docker buildx imagetools create --tag "${image}:latest" "${image}:${{ steps.v.outputs.version }}"
+    uses: ./.github/workflows/docker-latest.yml
+    with:
+      version: ${{ github.ref_name }}
 
   crates-io:
     name: Publish to crates.io

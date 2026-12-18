@@ -1,5 +1,5 @@
 //! Lightweight drive commands: logout, whoami, list, folder/file ops, trash.
-//! Mirrors og/cli command + drive service behaviour against DRIVE_NEW_API_URL.
+//! Mirrors upstream/cli command + drive service behaviour against DRIVE_NEW_API_URL.
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Local};
@@ -150,7 +150,7 @@ pub async fn whoami() -> Result<()> {
             Ok(())
         }
         Err(_) => {
-            // Session is expired or otherwise invalid: clear it, matching og's
+            // Session is expired or otherwise invalid: clear it, matching upstream's
             // whoami behaviour of logging the user out on a dead session, then
             // report failure (non-zero exit) via the same generic error path.
             let _ = auth::remove_account(&email);
@@ -161,7 +161,7 @@ pub async fn whoami() -> Result<()> {
     }
 }
 
-/// og `UsageService.INFINITE_LIMIT` — space limits at/above this mean "unlimited".
+/// upstream `UsageService.INFINITE_LIMIT` — space limits at/above this mean "unlimited".
 const INFINITE_LIMIT: u64 = 99 * 1024 * 1024 * 1024 * 1024;
 
 /// Derive a plan name from the payments tier `label` and subscription `type`,
@@ -193,7 +193,7 @@ fn cap_first(s: &str) -> String {
 }
 
 /// Account overview: plan, used space (drive/backups), space limit, per-file
-/// upload cap. Not an og command — assembled from the same endpoints og's
+/// upload cap. Not an upstream command — assembled from the same endpoints upstream's
 /// UsageService uses, plus a best-effort payments tier lookup for the plan name.
 pub async fn usage() -> Result<()> {
     let creds = auth::get_auth_details().await?;
@@ -367,37 +367,11 @@ async fn collect_all(
     folder_uuid: &str,
     folders: bool,
 ) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
-    let mut offset: u32 = 0;
-    loop {
-        let page = if folders {
-            api.get_folder_subfolders(token, folder_uuid, offset).await?
-        } else {
-            api.get_folder_subfiles(token, folder_uuid, offset).await?
-        };
-        let key = if folders { "folders" } else { "files" };
-        // Personal endpoints return `.folders`/`.files`; workspace endpoints
-        // return `.result`.
-        let arr = page
-            .get(key)
-            .or_else(|| page.get("result"))
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let got = arr.len() as u32;
-        for item in arr {
-            // Keep EXISTS items; workspace results may omit `status`.
-            let status = str_field(&item, "status");
-            if status.is_empty() || status == "EXISTS" {
-                out.push(item);
-            }
-        }
-        if got < 50 {
-            break;
-        }
-        offset += got;
+    if folders {
+        api.list_folder_subfolders(token, folder_uuid).await
+    } else {
+        api.list_folder_subfiles(token, folder_uuid).await
     }
-    Ok(out)
 }
 
 /// Render a list/trash-list table for the given folders + files.
@@ -683,23 +657,7 @@ pub async fn trash_list(extended: bool) -> Result<()> {
 }
 
 async fn collect_trash(api: &DriveApi, token: &str, kind: &str) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
-    let mut offset: u32 = 0;
-    loop {
-        let page = api.trash_paginated(token, kind, offset).await?;
-        let arr = page
-            .get("result")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let got = arr.len() as u32;
-        out.extend(arr);
-        if got == 0 {
-            break;
-        }
-        offset += got;
-    }
-    Ok(out)
+    api.list_trash(token, kind).await
 }
 
 pub async fn trash_restore_file(

@@ -1,7 +1,7 @@
-// Reference crypto values computed with the SAME logic as og/cli crypto.service.ts
+// Reference crypto values computed with the SAME logic as upstream/cli crypto.service.ts
 // Used to cross-check the Rust port. Run: node scripts/ref.js
 const { createCipheriv, createDecipheriv, createHash, pbkdf2Sync } = require('node:crypto');
-const { mnemonicToSeedSync } = require('../og/node_modules/bip39');
+const { mnemonicToSeedSync } = require('../upstream/node_modules/bip39');
 
 const SECRET = '6KYQBP847D4ATSFA';
 
