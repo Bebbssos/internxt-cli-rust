@@ -64,7 +64,7 @@ fn derive_name_parts(explicit_name: Option<&str>, fallback_path: &Path) -> Resul
 /// or `""` for an extensionless file. Kept in one place because the `--overwrite`
 /// pre-flight has to ask about exactly the `(plainName, type)` pair the upload
 /// itself will send — look it up under a different type and the collision is
-/// missed, leaving a duplicate behind.
+/// missed, so the create fails with a 409 instead of replacing.
 fn drive_file_type(path: &Path) -> String {
     path.extension()
         .and_then(|s| s.to_str())
@@ -147,7 +147,7 @@ async fn find_existing_files(
 /// With `use_stdin`, the body is read from stdin instead of `file_path`; `name`
 /// supplies the Drive name (required) and `size_hint` the byte length (optional).
 /// With `overwrite`, an existing file of the same name in the destination folder
-/// is replaced in place instead of a second entry being created.
+/// is replaced in place instead of the create failing on the name clash.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_file(
     file_path: Option<&str>,
@@ -845,6 +845,46 @@ async fn create_entry_retrying(
     Ok(res)
 }
 
+/// `replace_file` (`PUT /files/{uuid}`), retrying transient failures. The
+/// request is not quite idempotent: the server answers 400 when the new
+/// `fileId` already equals the entry's current one, which is exactly what a
+/// retry sees if a gateway error hid a replace that did go through. After a
+/// retry, that 400 counts as success only when the entry really points at
+/// `file_id` now; otherwise it stays a failure. (The server checks this before
+/// deleting the old network object, so a repeat never removes live content.)
+async fn replace_entry_retrying(
+    api: &DriveApi,
+    token: &str,
+    uuid: &str,
+    file_id: &str,
+    size: u64,
+    mut on_retry: impl FnMut(usize, &anyhow::Error),
+) -> Result<internxt_core::models::DriveFileData> {
+    let retried = std::sync::atomic::AtomicBool::new(false);
+    crate::retry::retry_transient(
+        || async {
+            match api.replace_file(token, uuid, file_id, size).await {
+                Ok(d) => Ok(d),
+                Err(e)
+                    if retried.load(Ordering::SeqCst)
+                        && internxt_core::api::api_status(&e) == Some(400) =>
+                {
+                    match api.get_file_meta(token, uuid).await {
+                        Ok(d) if d.file_id.as_deref() == Some(file_id) => Ok(d),
+                        _ => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        },
+        |n, e| {
+            retried.store(true, Ordering::SeqCst);
+            on_retry(n, e);
+        },
+    )
+    .await
+}
+
 /// The entry in `parent_uuid` whose network file is `file_id`, if any.
 async fn find_entry_by_file_id(
     api: &DriveApi,
@@ -861,7 +901,7 @@ async fn find_entry_by_file_id(
 
 /// Network-upload + create-entry for a single scanned file. `replace_uuid` is
 /// the entry the batched `--overwrite` pre-flight matched this file to, if any:
-/// present, the bytes replace it in place instead of creating a second entry.
+/// present, the bytes replace it in place instead of creating a new entry.
 #[allow(clippy::too_many_arguments)]
 async fn upload_one_file(
     net: &NetworkApi,
@@ -896,6 +936,17 @@ async fn upload_one_file(
     let creation = to_rfc3339(meta.created().unwrap_or_else(|_| SystemTime::now()));
     let modification = to_rfc3339(meta.modified().unwrap_or_else(|_| SystemTime::now()));
     let drive_file = match replace_uuid {
+        // Pointing the entry at the new bytes (`PUT /files/{uuid}`), retried
+        // on transient failures like a create is.
+        Some(uuid) if !file_id.is_empty() => {
+            replace_entry_retrying(api, token, uuid, &file_id, size, |n, e| {
+                pb.println(format!("Retrying {} (attempt {}): {e:#}", file.name, n + 1))
+            })
+            .await?
+        }
+        // An empty replacement trashes the old entry and creates a new one.
+        // Not retried: a retry after a create that did land would answer 409
+        // and leave the caller guessing which entry is live.
         Some(uuid) => {
             api.replace_file_or_recreate(
                 token,
@@ -943,7 +994,7 @@ async fn upload_one_file(
 
 /// Recursively upload a local folder tree to Internxt Drive. With `overwrite`,
 /// files that already exist at their destination are replaced in place rather
-/// than added alongside — the collision lookup is batched, one request per
+/// than failing on the name clash — the collision lookup is batched, one request per
 /// destination folder (see [`find_existing_files`]).
 pub async fn upload_folder(
     local_path: &str,
@@ -1083,8 +1134,8 @@ pub async fn upload_folder(
 
     // 3. Collision pre-flight (--overwrite only): one batched existence request
     //    per destination folder, before any bytes move. A failure here aborts
-    //    rather than falling back to plain creates — quietly leaving duplicates
-    //    behind is exactly what the flag was asked to prevent.
+    //    rather than falling back to plain creates, which would only fail with
+    //    a 409 on every name the flag was asked to replace.
     let replace_map = if overwrite && !ready.is_empty() {
         let wanted: Vec<(String, String, String)> = ready
             .iter()

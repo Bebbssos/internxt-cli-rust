@@ -54,10 +54,10 @@ diff upstream against them to find changes worth pulling in.
   does WebDAV; the rest are our backends). `IXR_THUMBNAILS=0` disables everywhere.
 - Retry with backoff on transient failures (`uploadFileWithRetry`, MAX_RETRIES/DELAYS_MS).
 - Name-collision pre-flight on upload — **the `--overwrite` half is done**; the
-  skip half isn't. `-o/--overwrite` on `upload file` (ported from og) and on
-  `upload folder` (ours; og has no such flag there) runs `check_duplicate_files`
+  skip half isn't. `-o/--overwrite` on `upload file` (ported from upstream) and on
+  `upload folder` (ours; upstream has no such flag there) runs `check_duplicate_files`
   before any bytes move and replaces the colliding entry in place instead of
-  letting the server create a second one. `upload folder` batches it — one
+  letting the create fail with a 409. `upload folder` batches it — one
   existence request per destination folder, chunked at 200 names like drive-web
   does on the same endpoint. What's left:
   - The *other* opt-in shape: `--skip-existing` / `--no-clobber`, i.e. leave the

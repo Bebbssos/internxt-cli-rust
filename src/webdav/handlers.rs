@@ -535,15 +535,26 @@ pub async fn put(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     // The entry as it now exists: size/fileId from what was written (the
     // response's may predate the update), timestamps from the create/replace
     // response where it has them. The same item goes into the cache and feeds
-    // the PUT `ETag` (mirrors upstream), so a client caching what it just wrote
-    // sees the same tag from a following PROPFIND/GET.
+    // the PUT `ETag` (mirrors upstream). For a create that is the tag a later
+    // PROPFIND/GET computes too. A replace answers with the row as it was
+    // before the update, so its tag changes once when the listing catches up
+    // (the cache then adopts Drive's times) — one extra revalidation for the
+    // client, not worth a metadata fetch per PUT.
     let mut written = FileItem::written(&result_uuid, &plain, &ftype, size, &file_id, &bucket, &now);
     if let Some(t) = created.updated_at.filter(|t| !t.is_empty()) {
         written.updated_at = t;
     }
     written.created_at = created.created_at.unwrap_or_default();
-    written.creation_time = created.creation_time.unwrap_or_default();
-    written.modification_time = created.modification_time.unwrap_or_default();
+    // Same fallbacks `tree::parse_file` applies to a listing (and upstream to
+    // its ETag input), so the response's fields hash the way a listing's do.
+    written.creation_time = created
+        .creation_time
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| written.created_at.clone());
+    written.modification_time = created
+        .modification_time
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| written.updated_at.clone());
     let put_etag = etag::file_etag(&written);
 
     if let Some(tmp) = &retained_tmp {

@@ -197,20 +197,35 @@ impl FolderCache {
         self.recent.lock().unwrap().remove(uuid);
     }
 
-    /// Give records the listing has confirmed Drive's `updatedAt`. Done
-    /// under one lock and only to the record still there (a newer record for
-    /// the same uuid, made in between, is left alone if it differs).
-    fn adopt_listed_times(&self, confirmed: &[(String, String)]) {
+    /// Give records the listing has confirmed Drive's own timestamps — all
+    /// four the WebDAV ETag hashes (see `webdav::etag`), so a record made from
+    /// what a backend wrote reports the same ETag as the listing it now
+    /// matches. Done under one lock and only to the record still there (a
+    /// newer record for the same uuid, made in between, is left alone if it
+    /// differs).
+    fn adopt_listed_times(&self, confirmed: &[(String, ListedTimes)]) {
         if confirmed.is_empty() {
             return;
         }
         let mut map = self.recent.lock().unwrap();
-        for (uuid, updated_at) in confirmed {
+        for (uuid, t) in confirmed {
             if let Some(e) = map.get_mut(uuid) {
                 match &mut e.items {
-                    Recent::File { item, .. } => item.updated_at = updated_at.clone(),
-                    Recent::Folder { item, .. } => item.updated_at = updated_at.clone(),
-                    Recent::Gone => {}
+                    Recent::File { item, .. } if t.record == record_key_file(item) => {
+                        item.updated_at = t.updated_at.clone();
+                        item.created_at = t.created_at.clone();
+                        item.creation_time = t.creation_time.clone();
+                        item.modification_time = t.modification_time.clone();
+                    }
+                    Recent::Folder { item, .. } if t.record == record_key_folder(item) => {
+                        item.updated_at = t.updated_at.clone();
+                        item.created_at = t.created_at.clone();
+                        item.creation_time = t.creation_time.clone();
+                        item.modification_time = t.modification_time.clone();
+                    }
+                    // Gone, or a newer record made since the listing was
+                    // matched: the listing's times aren't its times.
+                    _ => {}
                 }
             }
         }
@@ -234,7 +249,7 @@ impl FolderCache {
             return;
         }
         let state: HashMap<&str, &Recent> = recent.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        let mut confirmed: Vec<(String, String)> = Vec::new();
+        let mut confirmed: Vec<(String, ListedTimes)> = Vec::new();
         files.retain_mut(|f| match state.get(f.uuid.as_str()) {
             None => true,
             Some(Recent::File { parent: p, item }) if p == parent => {
@@ -244,9 +259,9 @@ impl FolderCache {
                     && f.file_id == item.file_id
                 {
                     // The listing has caught up: from now on the record
-                    // carries Drive's own updatedAt (clients' ETags derive
-                    // from it), and still covers a listing that lags again.
-                    confirmed.push((f.uuid.clone(), f.updated_at.clone()));
+                    // carries Drive's own timestamps (clients' ETags derive
+                    // from them), and still covers a listing that lags again.
+                    confirmed.push((f.uuid.clone(), ListedTimes::of_file(f)));
                 } else {
                     *f = item.clone();
                 }
@@ -272,12 +287,12 @@ impl FolderCache {
             return;
         }
         let state: HashMap<&str, &Recent> = recent.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        let mut confirmed: Vec<(String, String)> = Vec::new();
+        let mut confirmed: Vec<(String, ListedTimes)> = Vec::new();
         folders.retain_mut(|f| match state.get(f.uuid.as_str()) {
             None => true,
             Some(Recent::Folder { parent: p, item }) if p == parent => {
                 if f.plain_name == item.plain_name {
-                    confirmed.push((f.uuid.clone(), f.updated_at.clone()));
+                    confirmed.push((f.uuid.clone(), ListedTimes::of_folder(f)));
                 } else {
                     *f = item.clone();
                 }
@@ -295,6 +310,55 @@ impl FolderCache {
             }
         }
     }
+}
+
+/// The timestamps a listing confirmed for a recorded item.
+struct ListedTimes {
+    /// The matched record's identity (see `record_key_*`), so the times only
+    /// land on that record and not on a newer one written in between.
+    record: String,
+    updated_at: String,
+    created_at: String,
+    creation_time: String,
+    modification_time: String,
+}
+
+impl ListedTimes {
+    fn of_file(f: &FileItem) -> Self {
+        ListedTimes {
+            record: record_key_file(f),
+            updated_at: f.updated_at.clone(),
+            created_at: f.created_at.clone(),
+            creation_time: f.creation_time.clone(),
+            modification_time: f.modification_time.clone(),
+        }
+    }
+
+    fn of_folder(f: &FolderItem) -> Self {
+        ListedTimes {
+            record: record_key_folder(f),
+            updated_at: f.updated_at.clone(),
+            created_at: f.created_at.clone(),
+            creation_time: f.creation_time.clone(),
+            modification_time: f.modification_time.clone(),
+        }
+    }
+}
+
+/// The fields `apply_files` matches a listed file against its record on.
+fn record_key_file(f: &FileItem) -> String {
+    format!(
+        "{}\0{}\0{}\0{}",
+        f.plain_name,
+        f.file_type,
+        f.size,
+        f.file_id.as_deref().unwrap_or("")
+    )
+}
+
+/// The field `apply_folders` matches a listed folder against its record on.
+fn record_key_folder(f: &FolderItem) -> String {
+    f.plain_name.clone()
 }
 
 #[cfg(test)]
@@ -342,6 +406,9 @@ mod tests {
         cache.record_file("p", mine);
         let mut drive = file("u", "f", 5);
         drive.updated_at = "drive".into();
+        drive.created_at = "created".into();
+        drive.creation_time = "ctime".into();
+        drive.modification_time = "mtime".into();
         let mut listed = vec![drive.clone()];
         cache.apply_files("p", &mut listed);
         assert_eq!(listed[0].updated_at, "drive");
@@ -350,5 +417,58 @@ mod tests {
         cache.apply_files("p", &mut later);
         assert_eq!(later.len(), 1);
         assert_eq!(later[0].updated_at, "drive");
+        // Every timestamp the WebDAV ETag hashes is adopted, not only
+        // updatedAt, so the lagging listing's ETag matches the caught-up one.
+        assert_eq!(later[0].created_at, "created");
+        assert_eq!(later[0].creation_time, "ctime");
+        assert_eq!(later[0].modification_time, "mtime");
+    }
+
+    #[test]
+    fn folder_overlay_adopts_every_listed_time() {
+        let cache = FolderCache::new(0);
+        let mine = FolderItem {
+            uuid: "d".into(),
+            plain_name: "dir".into(),
+            updated_at: "local".into(),
+            created_at: String::new(),
+            creation_time: String::new(),
+            modification_time: String::new(),
+        };
+        cache.record_folder("p", mine.clone());
+        let drive = FolderItem {
+            updated_at: "drive".into(),
+            created_at: "created".into(),
+            creation_time: "ctime".into(),
+            modification_time: "mtime".into(),
+            ..mine
+        };
+        let mut listed = vec![drive.clone()];
+        cache.apply_folders("p", &mut listed);
+        let mut later: Vec<FolderItem> = vec![];
+        cache.apply_folders("p", &mut later);
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].updated_at, "drive");
+        assert_eq!(later[0].created_at, "created");
+        assert_eq!(later[0].creation_time, "ctime");
+        assert_eq!(later[0].modification_time, "mtime");
+    }
+
+    #[test]
+    fn listed_times_skip_a_record_rewritten_in_between() {
+        let cache = FolderCache::new(0);
+        let first = file("u", "f", 5);
+        let mut listed = first.clone();
+        listed.updated_at = "drive".into();
+        let times = ListedTimes::of_file(&listed);
+        // A second write to the same uuid lands after the listing was matched.
+        let mut newer = file("u", "f", 9);
+        newer.updated_at = "newer".into();
+        cache.record_file("p", newer);
+        cache.adopt_listed_times(&[("u".into(), times)]);
+        let mut later: Vec<FileItem> = vec![];
+        cache.apply_files("p", &mut later);
+        assert_eq!(later[0].size, 9);
+        assert_eq!(later[0].updated_at, "newer");
     }
 }

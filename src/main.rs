@@ -776,7 +776,7 @@ struct UploadFileArgs {
     #[arg(short = 's', long)]
     size: Option<u64>,
     /// Overwrite the file if a file with the same name already exists in the
-    /// destination folder, instead of adding a second file with the same name.
+    /// destination folder, instead of failing on the name clash.
     /// The existing entry keeps its uuid, except when the new content is empty
     /// (an empty file can't replace content in place, so it is recreated).
     #[arg(short = 'o', long, default_value_t = false)]
@@ -802,7 +802,7 @@ struct UploadFolderArgs {
     #[arg(long, default_value_t = false)]
     exclude_empty_files: bool,
     /// Replace files that already exist at their destination instead of
-    /// creating a second entry alongside each. The collision check is batched:
+    /// failing on the name clash. The collision check is batched:
     /// one request per destination folder, before any transfer starts.
     #[arg(short, long, default_value_t = false)]
     overwrite: bool,

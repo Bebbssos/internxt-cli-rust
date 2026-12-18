@@ -822,8 +822,9 @@ requires `--name`), `-n/--name <NAME>` (Drive filename; required with
 `-s/--size <BYTES>` (exact stdin length — streams directly if given,
 otherwise stdin is spooled to a temp file to learn its size), `-o/--overwrite`
 (if a file with the same name already exists in the destination, replace its
-content in place, keeping its uuid, instead of adding a second file with that
-name; an empty replacement is recreated under a new uuid), plus the [upload-limit flags](#upload-size-limit).
+content in place, keeping its uuid, instead of failing on the name clash; an
+empty replacement is recreated under a new uuid), plus the
+[upload-limit flags](#upload-size-limit).
 
 ```sh
 ixr upload-file -f ./file.bin -i <folder-uuid>
@@ -833,11 +834,12 @@ ixr upload-file -f ./big.iso --no-upload-limit          # disable the cap
 tar -c ./dir | ixr upload-file --stdin --name dir.tar --dest-path /Backups
 ```
 
-By default Internxt keeps both entries when a file of the same name already
-exists in the destination folder. `-o/--overwrite` looks the name up first
-(one request, before any bytes are sent) and, if it's taken, swaps the new
-content into the existing file instead of creating a second one — the uuid,
-and therefore any share link, stays the same. Works with `--stdin` too.
+By default the upload fails when a file of the same name already exists in
+the destination folder (Drive answers `409`, and the error suggests
+`--overwrite`). `-o/--overwrite` looks the name up first (one request, before
+any bytes are sent) and, if it's taken, swaps the new content into the
+existing file — the uuid, and therefore any share link, stays the same. Works
+with `--stdin` too.
 
 A thumbnail is generated automatically for image sources (best-effort, never
 fails the upload) — see [`thumbnail`](#thumbnail).
@@ -861,18 +863,18 @@ their destination — see below), plus the
 ixr upload-folder -f ./my-folder                # -i for a destination folder
 ixr upload-folder -f ./my-folder --dest-path /Backups
 ixr upload-folder -f ./my-folder --exclude-empty-files   # skip 0-byte files
-ixr upload-folder -f ./my-folder --overwrite    # replace, don't duplicate
+ixr upload-folder -f ./my-folder --overwrite    # replace files that exist
 ```
 
 `-o/--overwrite` behaves like `upload file`'s, extended to the whole tree:
 each file that already exists at its destination is replaced in place instead
-of added alongside. The collision lookup is **batched** — one request per
-destination folder (in chunks of 200 names), all of them before any transfer
-starts — so re-uploading a large tree costs a handful of extra requests, not
-one per file. If a lookup fails the command aborts rather than falling back
-to plain uploads, since quietly leaving duplicates behind is what the flag
-exists to prevent. This flag has no upstream equivalent; the official CLI
-only has `--overwrite` on `upload-file`.
+of failing with a name clash. The collision lookup is **batched** — one
+request per destination folder (in chunks of 200 names), all of them before
+any transfer starts — so re-uploading a large tree costs a handful of extra
+requests, not one per file. If a lookup fails the command aborts rather than
+falling back to plain uploads, which would just fail on every existing name.
+This flag has no upstream equivalent; the official CLI only has `--overwrite`
+on `upload-file`.
 
 Empty (0-byte) files are included by default and uploaded like any other
 file. Internxt's free/legacy plans reject them server-side (`HTTP 402
