@@ -4,7 +4,7 @@
 //! becomes a path via the folders `ancestors` endpoint, and a path becomes a
 //! uuid either in one request (`GET /files|folders/meta?path=`, when it's an
 //! ordinary path from the account root) or by walking the folder tree one
-//! listing per component (workspace-aware, like `serve::tree` but cache-free
+//! listing per component (like `serve::tree` but cache-free
 //! and available without the serve features). The walk stays the source of
 //! truth: the single-request lookup is a pure optimization that hands back to
 //! it whenever it can't answer — see [`resolve_via_meta`].
@@ -62,8 +62,7 @@ fn file_display_name(v: &Value) -> String {
     }
 }
 
-/// GET /backup/deviceAsFolder — the account's backup devices (personal only;
-/// callers must check `api.is_workspace()` first). Shared by the `//backups/`
+/// GET /backup/deviceAsFolder — the account's backup devices. Shared by the `//backups/`
 /// path escape here and by `backups.rs`'s own device commands.
 pub(crate) async fn fetch_backup_devices(api: &DriveApi, token: &str) -> Result<Vec<Value>> {
     let resp = api.get_backup_devices(token).await?;
@@ -151,7 +150,7 @@ pub struct Resolved {
 
 /// Walk pre-split `comps` from `root`. Shared by the default `/...` walk and
 /// the `//backups/<device>/...` walk (rooted at the device instead of the
-/// account/workspace root) — `display` is only used to phrase error messages.
+/// account root) — `display` is only used to phrase error messages.
 async fn walk_components(
     api: &DriveApi,
     token: &str,
@@ -222,9 +221,6 @@ async fn resolve_namespaced_path(
             if comps.len() < 2 {
                 return Err(anyhow!("Specify a backup device: //backups/<device>[/path...]"));
             }
-            if api.is_workspace() {
-                return Err(anyhow!("Backups are personal-account only; not available in an active workspace"));
-            }
             let devices = fetch_backup_devices(api, token).await?;
             let device = resolve_backup_device(&devices, &comps[1])?;
             let device_uuid = str_field(device, "uuid");
@@ -261,11 +257,8 @@ fn meta_path(comps: &[String]) -> String {
 ///
 /// Not every path is eligible, and an ineligible one is `None` without any
 /// request: a `//`-namespaced path (`//backups/<device>/...` is rooted at a
-/// device, `//drive/...` deliberately means the walk), the root itself (which
-/// costs no request at all to "resolve"), and anything under an active
-/// workspace — these endpoints have no workspace-scoped variant (og exposes
-/// none), so there they would answer about the personal drive, which is a
-/// wrong item rather than a slow one.
+/// device, `//drive/...` deliberately means the walk) and the root itself
+/// (which costs no request at all to "resolve").
 ///
 /// The endpoints want an absolute path, and rebuilding it from [`components`]
 /// normalizes away the leading, trailing and doubled slashes callers may pass.
@@ -291,7 +284,7 @@ fn meta_path(comps: &[String]) -> String {
 /// back on *every* unhappy answer also means a server-side change to these
 /// endpoints can only ever cost speed, never correctness.
 async fn resolve_via_meta(api: &DriveApi, token: &str, path: &str, expect: Expect) -> Option<Resolved> {
-    if path.starts_with("//") || api.is_workspace() {
+    if path.starts_with("//") {
         return None;
     }
     let comps = components(path);
@@ -343,12 +336,12 @@ fn meta_file_name_is(file: &internxt_core::models::DriveFileData, wanted: &str) 
     }
 }
 
-/// Resolve `path` from the account/workspace root to a Drive item, in one
+/// Resolve `path` from the account root to a Drive item, in one
 /// request where [`resolve_via_meta`] can and by walking the folder tree
 /// otherwise. A leading `//` escapes into an explicit namespace instead — see
 /// the module doc.
 ///
-/// `root` must be the account's (or the active workspace's) root folder, since
+/// `root` must be the account's root folder, since
 /// that is what the single-request `?path=` lookup resolves against. To
 /// resolve a path inside an arbitrary subtree — a backup device's folder —
 /// use [`resolve_path_in_subtree`], which only ever walks.
@@ -366,7 +359,7 @@ pub async fn resolve_path(
 }
 
 /// The always-walk half of [`resolve_path`]: its fallback, and the entry point
-/// for callers whose `root` is *not* the account/workspace root but an
+/// for callers whose `root` is *not* the account root but an
 /// arbitrary subtree (a backup device's folder). Such a root has to walk — the
 /// `?path=` endpoints only understand paths from the account root, and would
 /// happily answer about a same-named path over there instead.
@@ -389,7 +382,7 @@ pub async fn resolve_path_in_subtree(
 /// `String` uuid field (inode tables, handle maps, ...) so none of them need
 /// a parallel virtual-aware type — only `serve::tree` decodes it, right
 /// before it would otherwise feed the string to a real API call. Encodes the
-/// real account/workspace root uuid so the sentinel alone is enough to
+/// real account root uuid so the sentinel alone is enough to
 /// produce a real `drive` child. A leading NUL makes collision with a real
 /// uuid or plainName impossible.
 const VIRTUAL_ROOT_PREFIX: &str = "\0virtual-root:";
@@ -398,7 +391,7 @@ const VIRTUAL_ROOT_PREFIX: &str = "\0virtual-root:";
 /// string), so unlike `VIRTUAL_ROOT_PREFIX` this needs no payload.
 pub const VIRTUAL_BACKUPS_UUID: &str = "\0virtual-backups";
 
-/// Encode `real_root` (the account/workspace root) into a `//`-sentinel uuid.
+/// Encode `real_root` (the account root) into a `//`-sentinel uuid.
 pub fn encode_virtual_root(real_root: &str) -> String {
     format!("{VIRTUAL_ROOT_PREFIX}{real_root}")
 }
@@ -452,16 +445,12 @@ pub fn virtual_node_for(path: Option<&str>) -> Option<VirtualNode> {
 pub async fn virtual_entries(api: &DriveApi, token: &str, root: &str, node: &VirtualNode) -> Result<Vec<VirtualEntry>> {
     match node {
         VirtualNode::Root => {
-            let mut out = vec![VirtualEntry::Real { name: "drive".to_string(), uuid: root.to_string() }];
-            if !api.is_workspace() {
-                out.push(VirtualEntry::Nested { name: "backups".to_string(), node: VirtualNode::BackupsRoot });
-            }
-            Ok(out)
+            Ok(vec![
+                VirtualEntry::Real { name: "drive".to_string(), uuid: root.to_string() },
+                VirtualEntry::Nested { name: "backups".to_string(), node: VirtualNode::BackupsRoot },
+            ])
         }
         VirtualNode::BackupsRoot => {
-            if api.is_workspace() {
-                return Err(anyhow!("Backups are personal-account only; not available in an active workspace"));
-            }
             let devices = fetch_backup_devices(api, token).await?;
             Ok(devices
                 .iter()
@@ -517,9 +506,6 @@ pub async fn resolve_path_or_virtual(
             if expect == Expect::File {
                 return Err(anyhow!("'//backups' is a virtual folder, not a file"));
             }
-            if api.is_workspace() {
-                return Err(anyhow!("Backups are personal-account only; not available in an active workspace"));
-            }
             return Ok(PathTarget::Virtual(VirtualNode::BackupsRoot));
         }
     }
@@ -546,13 +532,9 @@ fn folder_path_from_ancestors(anc: &Value, root: &str) -> String {
 /// Given a folder's ancestors array (target first → root last), check
 /// whether a backup device appears in the chain; if so, return the
 /// `//backups/<device>/...` path for the target instead of a root-relative
-/// one. `None` when no device is found (or a workspace is active — backups
-/// are personal-account only) so the caller falls back to
+/// one. `None` when no device is found, so the caller falls back to
 /// `folder_path_from_ancestors`.
 async fn backups_relative_path(api: &DriveApi, token: &str, anc: &Value) -> Result<Option<String>> {
-    if api.is_workspace() {
-        return Ok(None);
-    }
     let arr = anc.as_array().cloned().unwrap_or_default();
     let devices = match fetch_backup_devices(api, token).await {
         Ok(d) => d,
@@ -583,7 +565,7 @@ async fn backups_relative_path(api: &DriveApi, token: &str, anc: &Value) -> Resu
 
 /// Reconstruct the full path of an item (file or folder) from its uuid.
 /// Returns `(path, is_folder)`. Prints `//backups/<device>/...` when the
-/// item lives under a backup device instead of the account/workspace root.
+/// item lives under a backup device instead of the account root.
 pub async fn path_from_id(
     api: &DriveApi,
     token: &str,
@@ -701,7 +683,7 @@ pub fn validate_name(name: &str) -> Result<()> {
 ///
 /// Drive names are whatever the server accepted — and it accepts `..`, names
 /// with `/`, even absolute paths (via a rename, or from whoever owns a shared
-/// or workspace folder). Joined unchecked, `Path::join` walks up out of the
+/// folder). Joined unchecked, `Path::join` walks up out of the
 /// target directory or, for an absolute name, replaces it outright. So every
 /// place a remote name becomes part of a local path goes through here (via
 /// [`join_local`] for multi-component relative paths), and an unsafe name is

@@ -1,8 +1,7 @@
 //! Drive-tree navigation shared by the serve backends (WebDAV, FUSE, future
 //! sftp/smb). Resolves a path (a list of name components) to a Drive item by
 //! walking the folder tree from a root using the paginated `subfolders` /
-//! `subfiles` listings — workspace-aware (those calls route through
-//! `/workspaces/{id}/…`) and needing no local database.
+//! `subfiles` listings, needing no local database.
 //!
 //! The WebDAV-specific URL parsing (`Resource`, trailing-slash semantics) lives
 //! in `webdav::resource`; only the protocol-agnostic tree walk is here.
@@ -100,7 +99,7 @@ where
 }
 
 /// A folder from a `create_folder` response, falling back to `name` when the
-/// response (e.g. a workspace one) leaves `plainName` out.
+/// response leaves `plainName` out.
 pub fn created_folder(v: &Value, name: &str) -> FolderItem {
     let mut f = parse_folder(v);
     if f.plain_name.is_empty() {
@@ -226,18 +225,18 @@ pub(crate) fn is_virtual(uuid: &str) -> bool {
 /// their real lookup with one check.
 async fn virtual_folder_children(api: &DriveApi, token: &str, folder_uuid: &str) -> Option<Result<Vec<FolderItem>>> {
     if let Some(real_root) = paths::decode_virtual_root(folder_uuid) {
-        let mut out = vec![FolderItem {
-            uuid: real_root.to_string(),
-            plain_name: "drive".to_string(),
-            ..Default::default()
-        }];
-        if !api.is_workspace() {
-            out.push(FolderItem {
+        let out = vec![
+            FolderItem {
+                uuid: real_root.to_string(),
+                plain_name: "drive".to_string(),
+                ..Default::default()
+            },
+            FolderItem {
                 uuid: paths::VIRTUAL_BACKUPS_UUID.to_string(),
                 plain_name: "backups".to_string(),
                 ..Default::default()
-            });
-        }
+            },
+        ];
         return Some(Ok(out));
     }
     if folder_uuid == paths::VIRTUAL_BACKUPS_UUID {

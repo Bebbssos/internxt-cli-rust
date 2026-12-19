@@ -35,13 +35,9 @@ pub async fn recents(limit: u32, extended: bool) -> Result<()> {
 
     // A non-empty result already answers "has this account ever uploaded
     // anything?", so the extra `/users/me/upload-status` round-trip only
-    // happens on the empty path. It's a personal-account endpoint with no
-    // workspace-scoped variant, so inside a workspace we don't ask (and don't
-    // claim): an empty workspace listing says nothing about the personal drive.
+    // happens on the empty path.
     let ever_uploaded = if !files.is_empty() {
         Some(true)
-    } else if api.is_workspace() {
-        None
     } else {
         api.has_uploaded_files(&creds.token).await.ok()
     };
@@ -82,8 +78,8 @@ pub async fn recents(limit: u32, extended: bool) -> Result<()> {
 
     if files.is_empty() {
         // `Some(false)` is the one case worth spelling out: the account is
-        // empty, not merely quiet. `None` (workspace, or the status call
-        // failed) falls back to the neutral wording.
+        // empty, not merely quiet. `None` (the status call failed) falls
+        // back to the neutral wording.
         output::status(if ever_uploaded == Some(false) {
             "No recent files — this account has never uploaded anything."
         } else {

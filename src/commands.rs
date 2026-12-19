@@ -227,7 +227,7 @@ pub async fn upload_file(
 
     try_upload_thumbnail(&creds, &drive_file.uuid, &file_type, path, size).await;
 
-    emit_upload_success(&creds, &drive_file, existing.is_some());
+    emit_upload_success(&drive_file, existing.is_some());
     Ok(())
 }
 
@@ -373,7 +373,7 @@ async fn upload_from_stdin(
         overwrite,
     )
     .await?;
-    emit_upload_success(creds, &drive_file, existing.is_some());
+    emit_upload_success(&drive_file, existing.is_some());
     Ok(())
 }
 
@@ -473,21 +473,13 @@ async fn reject_if_more_data<R: tokio::io::AsyncRead + Unpin>(
 }
 
 /// Emit the "File uploaded successfully" line (human + JSON).
-fn emit_upload_success(
-    creds: &internxt_core::models::Credentials,
-    drive_file: &internxt_core::models::DriveFileData,
-    overwritten: bool,
-) {
-    let ws_suffix = creds
-        .workspace_id()
-        .map(|id| format!("?workspaceid={id}"))
-        .unwrap_or_default();
+fn emit_upload_success(drive_file: &internxt_core::models::DriveFileData, overwritten: bool) {
     // upstream says "overwritten" rather than "uploaded" when --overwrite replaced an
     // existing entry; `overwritten` in the JSON is the machine-readable half.
     let verb = if overwritten { "overwritten" } else { "uploaded" };
     crate::output::emit(
         &format!(
-            "File {verb} successfully, view it at {}/file/{}{ws_suffix}",
+            "File {verb} successfully, view it at {}/file/{}",
             config::drive_web_url(),
             drive_file.uuid
         ),

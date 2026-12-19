@@ -37,11 +37,10 @@ impl SharedCreds {
     }
 }
 
-/// Periodically refresh the session (and workspace) token so a long-lived
-/// backend doesn't outlive its credentials. The account and workspace are
-/// pinned to what `shared` holds now (see [`crate::auth::PinnedIdentity`]), so
-/// switching/logging out/changing workspace in another shell never changes
-/// who a running server acts as. Best-effort: on failure (including the pinned
+/// Periodically refresh the session token so a long-lived backend doesn't
+/// outlive its credentials. The account is pinned to what `shared` holds now
+/// (see [`crate::auth::PinnedIdentity`]), so switching/logging out in another
+/// shell never changes who a running server acts as. Best-effort: on failure (including the pinned
 /// account having been logged out) the last good snapshot is kept, and keeps
 /// serving until its token expires, and an error is logged every tick.
 pub fn spawn_refresh(shared: Arc<SharedCreds>) {

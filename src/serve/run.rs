@@ -159,7 +159,7 @@ pub struct Shared {
     /// Per-file upload size cap, resolved once (flags/env/plan) for every backend.
     pub upload_limit: crate::upload_limit::UploadLimit,
     /// Folder uuid exposed as the root of every backend (`--folder-uuid`, or the
-    /// account / workspace root).
+    /// account root).
     pub root_folder: String,
     /// The root folder's `updatedAt`, fetched once for all backends.
     pub root_updated_at: String,
@@ -169,7 +169,7 @@ pub struct Shared {
 pub struct ServeConfig {
     /// Backends to launch (validated, de-duplicated, non-empty).
     pub protocols: Vec<Protocol>,
-    /// Shared root selector; `None` = account / workspace root.
+    /// Shared root selector; `None` = account root.
     pub folder_uuid: Option<String>,
     /// Shared folder-listing cache TTL in seconds (already resolved: `--no-cache`
     /// collapses to 0).

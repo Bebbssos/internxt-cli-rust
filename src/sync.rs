@@ -3,8 +3,7 @@
 //! One-shot reconcile pass, not a daemon. The source side always wins — no
 //! bidirectional mode, no conflict policy, no sync-state DB. Change detection
 //! compares `size`, then `modificationTime` (±2s FS-granularity tolerance).
-//! Tree walk is keyed by POSIX relative path, case-sensitive. Workspace-aware for
-//! free via `DriveApi::for_credentials` + the `creds.*()` helpers.
+//! Tree walk is keyed by POSIX relative path, case-sensitive.
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};

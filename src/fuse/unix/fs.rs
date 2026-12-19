@@ -2194,27 +2194,23 @@ impl Drop for WriteHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use internxt_core::models::{Credentials, UserInfo};
+    use internxt_core::models::Credentials;
     use std::time::Instant;
 
     /// A minimal `Inner` — dummy credentials, no cache TTL, unlimited uploads —
     /// good enough to exercise the `pending_uploads` bookkeeping without
     /// touching the network (nothing here awaits anything network-bound).
     async fn test_inner() -> Arc<Inner> {
-        let creds = Credentials {
-            token: String::new(),
-            user: UserInfo {
-                email: String::new(),
-                mnemonic: String::new(),
-                bucket: String::new(),
-                bridge_user: String::new(),
-                user_id: String::new(),
-                root_folder_id: String::new(),
-                ecc_private_key: None,
-                kyber_private_key: None,
+        // Built from JSON rather than a struct literal, so it doesn't depend
+        // on which optional fields core's credential types carry.
+        let creds: Credentials = serde_json::from_value(serde_json::json!({
+            "token": "",
+            "user": {
+                "email": "", "mnemonic": "", "bucket": "", "bridge_user": "",
+                "user_id": "", "root_folder_id": "",
             },
-            workspace: None,
-        };
+        }))
+        .unwrap();
         // `no_upload_limit: true` short-circuits before any network call.
         let upload_limit = crate::upload_limit::resolve(
             &crate::upload_limit::UploadLimitArgs {

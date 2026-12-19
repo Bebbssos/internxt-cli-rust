@@ -1119,7 +1119,7 @@ fn check_preconditions(headers: &axum::http::HeaderMap, item: Option<&DriveItem>
 }
 
 /// 403 when `resource`'s parent is a virtual (`//`/`//backups`) folder: its
-/// children are the account/workspace root and the backup devices, which every
+/// children are the account root and the backup devices, which every
 /// serve backend treats as read-only (same rule as PUT/MKCOL/MOVE's
 /// destination). A missing parent passes — the caller's own lookup 404s.
 async fn refuse_virtual_parent(

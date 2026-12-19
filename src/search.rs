@@ -11,9 +11,6 @@
 //! which OR with each other. Size filters exclude folders by their nature (a
 //! folder has no size on the search index).
 //!
-//! Workspace-aware through the shared API client: with a workspace active the
-//! search runs against that workspace's drive, not the personal one.
-//!
 //! The search index carries only enough of a record to rank and label a hit,
 //! so a hit's `item` (bucket / fileId / size / type) is partial and may be
 //! absent entirely — the table dashes those cells rather than making numbers

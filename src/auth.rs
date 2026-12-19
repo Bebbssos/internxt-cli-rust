@@ -13,7 +13,7 @@
 
 use anyhow::{anyhow, Result};
 use internxt_core::crypto;
-use internxt_core::models::{Credentials, WorkspaceContext};
+use internxt_core::models::Credentials;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -57,7 +57,23 @@ fn read_accounts_file_in(dir: &Path) -> Result<AccountsFile> {
         Err(_) => return Ok(AccountsFile::default()),
     };
     let plain = crypto::decrypt_text(&encrypted)?;
-    Ok(serde_json::from_str(&plain)?)
+    parse_accounts_file(&plain)
+}
+
+/// Parse the decrypted accounts file, dropping data of removed features so an
+/// older file still loads and the next write leaves it out: a `workspace`
+/// saved by a former `workspaces use` (workspaces were removed — every account
+/// is back on its personal drive).
+fn parse_accounts_file(plain: &str) -> Result<AccountsFile> {
+    let mut v: serde_json::Value = serde_json::from_str(plain)?;
+    if let Some(accounts) = v.get_mut("accounts").and_then(|a| a.as_object_mut()) {
+        for entry in accounts.values_mut() {
+            if let Some(entry) = entry.as_object_mut() {
+                entry.remove("workspace");
+            }
+        }
+    }
+    Ok(serde_json::from_value(v)?)
 }
 
 /// Create `dir` owner-only (0700 on Unix from the moment it exists, not
@@ -191,9 +207,8 @@ pub fn set_active_account(email: &str) -> Result<()> {
 
 /// Save credentials and make that account the active one. Only `login` should
 /// use this (via [`save_login_credentials`]); everything that merely updates an
-/// existing account (token refresh, `workspaces use`/`unset`) goes through
-/// [`save_refreshed_credentials`] / [`set_account_workspace`] so acting under
-/// `IXR_USER` never moves the active pointer.
+/// existing account (token refresh) goes through [`save_refreshed_credentials`]
+/// so acting under `IXR_USER` never moves the active pointer.
 pub fn save_credentials(creds: &Credentials) -> Result<()> {
     update_accounts(|file| {
         file.accounts.insert(creds.user.email.clone(), creds.clone());
@@ -215,9 +230,7 @@ pub fn save_account_credentials_only(creds: &Credentials) -> Result<()> {
 }
 
 /// Persist the result of a token refresh into the account's *current* stored
-/// entry (active pointer untouched): the user token, and the workspace token
-/// only if the entry still points at the same workspace — a workspace
-/// selected or unset since `refreshed` was read is kept. An account removed
+/// entry (active pointer untouched): the user token. An account removed
 /// meanwhile (`logout` elsewhere) is not re-added: the write is dropped and
 /// this errors.
 pub fn save_refreshed_credentials(refreshed: &Credentials) -> Result<()> {
@@ -231,25 +244,7 @@ fn merge_refreshed(file: &mut AccountsFile, refreshed: &Credentials) -> Result<(
         .get_mut(email)
         .ok_or_else(|| no_longer_logged_in(email))?;
     entry.token = refreshed.token.clone();
-    let ws_id = |c: &Credentials| c.workspace.as_ref().map(|w| w.id.clone());
-    if ws_id(entry) == ws_id(refreshed) {
-        entry.workspace = refreshed.workspace.clone();
-    }
     Ok(())
-}
-
-/// `workspaces use`/`unset`: change only this account's stored workspace
-/// selection (active pointer and other accounts untouched). Errors, writing
-/// nothing, if the account was logged out meanwhile.
-pub fn set_account_workspace(email: &str, workspace: Option<WorkspaceContext>) -> Result<()> {
-    update_accounts(|file| {
-        let entry = file
-            .accounts
-            .get_mut(email)
-            .ok_or_else(|| no_longer_logged_in(email))?;
-        entry.workspace = workspace;
-        Ok(())
-    })
 }
 
 /// Remove a stored account. Clears the active pointer if it pointed there.
@@ -360,20 +355,29 @@ fn env_no_persist() -> bool {
 
 /// Whether this invocation must leave the credentials file untouched: the
 /// `IXR_USER` + `IXR_NO_PERSIST` pairing [`get_auth_details`] honours. Commands
-/// that write account state themselves (`workspaces use`/`unset`, `whoami`)
-/// check this too.
+/// that write account state themselves (`whoami`) check this too.
 pub fn no_persist() -> bool {
     env_account_override().is_some() && env_no_persist()
 }
 
-/// `IXR_WORKSPACE_ID`: mirrors upstream's docker-entrypoint `INXT_WORKSPACE_ID`, but
-/// scoped to this invocation only instead of persisting via `workspaces use`.
-/// Never written to disk.
-fn env_workspace_override() -> Option<String> {
-    std::env::var("IXR_WORKSPACE_ID")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+/// Workspaces were removed (as upstream did in 1.6.9). A script still setting
+/// `IXR_WORKSPACE_ID` expects to act inside a workspace; quietly running it
+/// against the personal drive instead could write files to the wrong place,
+/// so refuse until the variable is unset. Empty counts as unset, as it did
+/// when the variable still selected a workspace.
+fn reject_workspace_env() -> Result<()> {
+    let set = std::env::var_os("IXR_WORKSPACE_ID")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    reject_workspace_env_value(set)
+}
+
+fn reject_workspace_env_value(set: bool) -> Result<()> {
+    if set {
+        return Err(anyhow!(
+            "IXR_WORKSPACE_ID is set, but workspaces are no longer supported by ixr (removed, like in the official CLI). Unset IXR_WORKSPACE_ID; commands act on your personal drive."
+        ));
+    }
+    Ok(())
 }
 
 /// Refreshing credential accessor: resolve the target account (`IXR_USER`, else
@@ -386,10 +390,9 @@ fn env_workspace_override() -> Option<String> {
 /// With `IXR_USER` + `IXR_NO_PERSIST` both set, nothing this call learns or
 /// refreshes is written to disk — the account lives only for this invocation.
 ///
-/// If `IXR_WORKSPACE_ID` is set and differs from the persisted workspace (if
-/// any), it overrides `creds.workspace` for this call only — never persisted,
-/// never changes what `workspaces use` left active.
+/// Errors if the removed `IXR_WORKSPACE_ID` is still set.
 pub async fn get_auth_details() -> Result<Credentials> {
+    reject_workspace_env()?;
     let env_override = env_account_override();
     let no_persist = no_persist();
     let email = match env_override.clone().or(active_account_email()?) {
@@ -419,7 +422,7 @@ pub async fn get_auth_details() -> Result<Credentials> {
         None => return Err(anyhow!("Account {email} is not logged in.")),
     };
 
-    let (mut creds, changed) = internxt_core::auth::refresh_credentials(creds, |m| {
+    let (creds, changed) = internxt_core::auth::refresh_credentials(creds, |m| {
         crate::output::status(&format!("warning: {m}"))
     })
     .await
@@ -427,39 +430,17 @@ pub async fn get_auth_details() -> Result<Credentials> {
     if changed && !no_persist {
         save_refreshed_credentials(&creds)?;
     }
-
-    if let Some(workspace_id) = env_workspace_override() {
-        select_workspace(&mut creds, &workspace_id).await?;
-    }
     Ok(creds)
 }
 
-/// Point `creds` at workspace `workspace_id` for this process only (never
-/// persisted): a no-op when it already is, else rebuild the context from the
-/// account's available workspaces (errors if it's no longer one of them).
-async fn select_workspace(creds: &mut Credentials, workspace_id: &str) -> Result<()> {
-    if creds.workspace.as_ref().map(|w| w.id.as_str()) != Some(workspace_id) {
-        let resp = internxt_core::api::DriveApi::new()
-            .get_workspaces(&creds.token)
-            .await?;
-        let workspaces = crate::workspaces::available_workspaces(&resp);
-        creds.workspace =
-            Some(crate::workspaces::build_context(creds, &workspaces, workspace_id).await?);
-    }
-    Ok(())
-}
-
 /// The identity a long-running session (`serve`/`mount`, `vpn proxy`) was
-/// started as: the account and the workspace (or personal drive) its root
-/// folder, caches and open handles belong to. Its periodic refresh re-resolves
-/// exactly this, never "whatever is active now" — otherwise `accounts switch`,
-/// `workspaces use|unset` or `logout` in another shell would silently swap the
-/// identity of a running server underneath its state.
+/// started as: the account its root folder, caches and open handles belong
+/// to. Its periodic refresh re-resolves exactly this, never "whatever is
+/// active now" — otherwise `accounts switch` or `logout` in another shell
+/// would silently swap the identity of a running server underneath its state.
 #[derive(Clone, Debug)]
 pub struct PinnedIdentity {
     pub email: String,
-    /// `None` = personal drive.
-    pub workspace_id: Option<String>,
     /// Started under `IXR_USER` + `IXR_NO_PERSIST`: refresh from the in-memory
     /// session and never write the credentials file.
     no_persist: bool,
@@ -467,12 +448,10 @@ pub struct PinnedIdentity {
 
 impl PinnedIdentity {
     /// Pin the identity of the session `creds` came from (the result of the
-    /// startup [`get_auth_details`], so `IXR_USER`/`IXR_WORKSPACE_ID` are
-    /// already applied).
+    /// startup [`get_auth_details`], so `IXR_USER` is already applied).
     pub fn of(creds: &Credentials) -> Self {
         PinnedIdentity {
             email: creds.user.email.clone(),
-            workspace_id: creds.workspace.as_ref().map(|w| w.id.clone()),
             no_persist: no_persist(),
         }
     }
@@ -494,35 +473,20 @@ fn pinned_base(file: &AccountsFile, pin: &PinnedIdentity, last: &Credentials) ->
     })
 }
 
-/// Refresh a long-running session's credentials for exactly `pin`'s account
-/// and workspace, ignoring the active pointer, the persisted workspace and the
-/// environment at refresh time. A refreshed token is persisted under the
-/// pinned account's own entry (active pointer untouched) unless no-persist.
+/// Refresh a long-running session's credentials for exactly `pin`'s account,
+/// ignoring the active pointer and the environment at refresh time. A
+/// refreshed token is persisted under the pinned account's own entry (active
+/// pointer untouched) unless no-persist.
 pub async fn refresh_pinned(pin: &PinnedIdentity, last: &Credentials) -> Result<Credentials> {
-    let mut base = pinned_base(&read_accounts_file()?, pin, last)?;
-    // A workspace persisted for this account after startup (or a different
-    // one) isn't ours: refresh without it, so its token is neither refreshed
-    // nor allowed to fail this refresh, and put it back when saving.
-    let stored_ws = base.workspace.clone();
-    let ws_pinned = stored_ws.as_ref().map(|w| w.id.as_str()) == pin.workspace_id.as_deref();
-    if !ws_pinned {
-        base.workspace = None;
-    }
-    let (mut creds, changed) = internxt_core::auth::refresh_credentials(base, |m| {
+    let base = pinned_base(&read_accounts_file()?, pin, last)?;
+    let (creds, changed) = internxt_core::auth::refresh_credentials(base, |m| {
         crate::output::status(&format!("warning: {m}"))
     })
     .await
     .map_err(|e| anyhow!("{e} Run `ixr login` again."))?;
     if changed && !pin.no_persist {
-        // `creds` has no workspace when it isn't ours, so the merge keeps
-        // whatever workspace the entry holds by then; an account logged out
-        // meanwhile errors instead of being re-added.
+        // An account logged out meanwhile errors instead of being re-added.
         save_refreshed_credentials(&creds)?;
-    }
-    if !ws_pinned && let Some(id) = &pin.workspace_id {
-        select_workspace(&mut creds, id)
-            .await
-            .map_err(|e| anyhow!("workspace {id} this session was started in: {e:#}"))?;
     }
     Ok(creds)
 }
@@ -594,7 +558,7 @@ mod pinned_tests {
     }
 
     fn pin(email: &str, no_persist: bool) -> PinnedIdentity {
-        PinnedIdentity { email: email.into(), workspace_id: None, no_persist }
+        PinnedIdentity { email: email.into(), no_persist }
     }
 
     #[test]
@@ -622,13 +586,11 @@ mod pinned_tests {
         assert!(got.token.ends_with(".memory"));
     }
 
-    /// End to end against a sandboxed file: another account active and a
-    /// workspace persisted on the pinned account after startup — the refresh
-    /// still yields the pinned account's personal drive, and leaves the file
-    /// (active pointer included) alone. The later workspace's token is not a
-    /// JWT: proof it isn't refreshed (that would hit the network and fail).
+    /// End to end against a sandboxed file: another account active — the
+    /// refresh still yields the pinned account, and leaves the file (active
+    /// pointer included) alone.
     #[tokio::test]
-    async fn refresh_ignores_active_pointer_and_later_workspace_selection() {
+    async fn refresh_ignores_active_pointer() {
         let _guard = ENV_LOCK.lock().await;
         let tmp_home = std::env::temp_dir().join(format!("ixr-pintest-{}", std::process::id()));
         std::fs::create_dir_all(&tmp_home).unwrap();
@@ -636,23 +598,12 @@ mod pinned_tests {
             std::env::set_var("HOME", &tmp_home);
         }
         let a = creds("a@x", "sigA");
-        let mut a_stored = a.clone();
-        a_stored.workspace = Some(WorkspaceContext {
-            id: "ws-later".into(),
-            name: "later".into(),
-            token: "t".into(),
-            bucket: "wb".into(),
-            network_user: "nu".into(),
-            network_pass: "np".into(),
-            mnemonic: "m".into(),
-            root_folder_id: "ws-root".into(),
-        });
-        write_accounts_file(&file_with("b@x", &[a_stored, creds("b@x", "sigB")])).unwrap();
+        write_accounts_file(&file_with("b@x", &[a.clone(), creds("b@x", "sigB")])).unwrap();
         let before = std::fs::read(credentials_file()).unwrap();
 
         let got = refresh_pinned(&pin("a@x", false), &a).await.unwrap();
         assert_eq!(got.user.email, "a@x");
-        assert!(got.workspace.is_none(), "pinned personal drive");
+        assert_eq!(got.user.root_folder_id, "root-a@x");
         assert_eq!(std::fs::read(credentials_file()).unwrap(), before);
         assert_eq!(active_account_email().unwrap().as_deref(), Some("b@x"));
 
@@ -783,26 +734,54 @@ mod store_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A refresh keeps a workspace selected/unset after it read the entry.
+    /// A file written while workspaces existed — an account with a saved
+    /// `workspace` (from `workspaces use`) — still loads, on the personal
+    /// drive, and the next write drops the workspace data.
     #[test]
-    fn refresh_keeps_a_later_workspace_change() {
-        let mut file = AccountsFile::default();
-        let mut stored = creds("a@x", "old");
-        stored.workspace = Some(WorkspaceContext {
-            id: "ws".into(),
-            name: "n".into(),
-            token: "wt".into(),
-            bucket: "wb".into(),
-            network_user: "nu".into(),
-            network_pass: "np".into(),
-            mnemonic: "m".into(),
-            root_folder_id: "r".into(),
+    fn old_file_with_saved_workspace_loads_and_drops_it() {
+        let dir = tmp_dir("legacy-workspace");
+        ensure_private_dir(&dir).unwrap();
+        let legacy = serde_json::json!({
+            "active": "a@x",
+            "accounts": {
+                "a@x": {
+                    "token": "t",
+                    "user": {
+                        "email": "a@x", "mnemonic": "m", "bucket": "b", "bridge_user": "u",
+                        "user_id": "id", "root_folder_id": "root",
+                        "ecc_private_key": "k", "kyber_private_key": "k",
+                    },
+                    "workspace": {
+                        "id": "ws", "name": "n", "token": "wt", "bucket": "wb",
+                        "network_user": "nu", "network_pass": "np", "mnemonic": "wm",
+                        "root_folder_id": "wroot",
+                    },
+                },
+            },
         });
-        file.accounts.insert("a@x".into(), stored);
-        merge_refreshed(&mut file, &creds("a@x", "new")).unwrap();
-        let entry = &file.accounts["a@x"];
-        assert_eq!(entry.token, "new");
-        assert_eq!(entry.workspace.as_ref().map(|w| w.id.as_str()), Some("ws"));
+        std::fs::write(dir.join(CREDENTIALS_NAME), crypto::encrypt_text(&legacy.to_string())).unwrap();
+
+        let file = read_accounts_file_in(&dir).unwrap();
+        let c = &file.accounts["a@x"];
+        assert_eq!(file.active.as_deref(), Some("a@x"));
+        assert_eq!((c.bucket(), c.mnemonic(), c.root_folder()), ("b", "m", "root"));
+        assert_eq!((c.net_user(), c.net_pass()), ("u", "id"));
+
+        update_accounts_in(&dir, |_| Ok(())).unwrap();
+        let plain = crypto::decrypt_text(&std::fs::read_to_string(dir.join(CREDENTIALS_NAME)).unwrap()).unwrap();
+        let written: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        assert!(written["accounts"]["a@x"].get("workspace").is_none(), "{written}");
+        assert!(written["accounts"]["a@x"]["user"].get("ecc_private_key").is_none(), "{written}");
+        assert!(written["accounts"]["a@x"]["user"].get("kyber_private_key").is_none(), "{written}");
+        assert_eq!(written["accounts"]["a@x"]["user"]["root_folder_id"], "root");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspace_env_is_rejected_not_ignored() {
+        let err = reject_workspace_env_value(true).unwrap_err().to_string();
+        assert!(err.contains("Unset IXR_WORKSPACE_ID"), "{err}");
+        assert!(reject_workspace_env_value(false).is_ok());
     }
 
     #[cfg(unix)]

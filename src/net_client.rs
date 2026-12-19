@@ -3,7 +3,7 @@
 //! site. Serve/mount filesystem backends construct a `NetworkApi` per
 //! operation deep inside long-lived trait impls, far from where the flag is
 //! parsed — reading the global toggle here (mirrors `output::is_json()`) is
-//! the same reason `IXR_USER`/`IXR_WORKSPACE_ID` are read directly rather
+//! the same reason `IXR_USER` is read directly rather
 //! than threaded through call chains.
 
 use internxt_core::network::{NetworkApi, NetworkTimeouts};

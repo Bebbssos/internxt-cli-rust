@@ -1,5 +1,5 @@
-//! SMB/CIFS server mode. Serves an Internxt Drive (or active workspace, or a
-//! chosen subfolder) as an SMB2/3 share, mountable by Windows (`net use`),
+//! SMB/CIFS server mode. Serves an Internxt Drive (or a chosen
+//! subfolder) as an SMB2/3 share, mountable by Windows (`net use`),
 //! Linux (`mount -t cifs`), macOS and any SMB client.
 //!
 //! Runs in the foreground like the other `serve` backends: it binds, then

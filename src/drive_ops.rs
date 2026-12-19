@@ -20,7 +20,7 @@ fn fallback_root(uuid: Option<&str>, root: &str) -> String {
 }
 
 /// `true` when `uuid` names a root that must never be moved, renamed, trashed
-/// or deleted: the personal root, the active workspace's root (`roots`), or a
+/// or deleted: the account's root (`roots`), or a
 /// `//`/`//backups` virtual sentinel. Compared trimmed and case-insensitively,
 /// since a `--id` is passed through verbatim.
 fn is_protected_root(uuid: &str, roots: &[&str]) -> bool {
@@ -35,7 +35,7 @@ fn is_protected_root(uuid: &str, roots: &[&str]) -> bool {
 /// request, so a `/`, `//drive`, an empty path component or the root's own
 /// uuid can't take the whole drive with it.
 fn refuse_root(creds: &internxt_core::models::Credentials, folder_id: &str, action: &str) -> Result<()> {
-    if is_protected_root(folder_id, &[creds.root_folder(), &creds.user.root_folder_id]) {
+    if is_protected_root(folder_id, &[creds.root_folder()]) {
         return Err(anyhow!("Refusing to {action} the root folder"));
     }
     Ok(())
@@ -152,27 +152,18 @@ pub async fn logout(all: bool) -> Result<()> {
 /// later can't leak through here. Same key names as the full record.
 fn public_login(creds: &internxt_core::models::Credentials) -> serde_json::Value {
     let u = &creds.user;
-    let mut login = json!({
+    json!({
         "user": {
             "email": u.email,
             "bucket": u.bucket,
             "bridge_user": u.bridge_user,
             "root_folder_id": u.root_folder_id,
         },
-    });
-    if let Some(w) = &creds.workspace {
-        login["workspace"] = json!({
-            "id": w.id,
-            "name": w.name,
-            "bucket": w.bucket,
-            "root_folder_id": w.root_folder_id,
-        });
-    }
-    login
+    })
 }
 
 /// `whoami`. `show_secrets` puts the full stored credentials (token, mnemonic,
-/// keys, network password) in the `--json` output, as earlier versions always
+/// network password) in the `--json` output, as earlier versions always
 /// did; without it only [`public_login`] is printed.
 pub async fn whoami(show_secrets: bool) -> Result<()> {
     let creds = match auth::read_credentials() {
@@ -214,16 +205,14 @@ pub async fn whoami(show_secrets: bool) -> Result<()> {
                 "Your session has expired. You have been logged out. Please log in again."
             ))
         }
-        // Anything else (a network error, a workspace token that couldn't be
-        // refreshed, ...) says nothing about the account's own session: report
+        // Anything else (a network error, ...) says nothing about the account's own session: report
         // it and keep the account.
         Err(e) => Err(anyhow!("Could not verify the session for {email}: {e:#}")),
     }
 }
 
 /// Whether a `refresh_credentials` error means the account's own session is
-/// dead (so `whoami` should log it out), as opposed to a transient or
-/// workspace-only failure. Core reports the two local verdicts as plain
+/// dead (so `whoami` should log it out), as opposed to a transient failure. Core reports the two local verdicts as plain
 /// messages (stored token unparsable / mnemonic invalid, token expired); a
 /// Drive 401 anywhere in the chain counts too.
 fn is_dead_session(e: &anyhow::Error) -> bool {
@@ -872,12 +861,6 @@ mod exit_code_tests {
             "user": {
                 "email": "a@b.c", "mnemonic": "SECRET-mnemonic", "bucket": "bkt",
                 "bridge_user": "bu", "user_id": "SECRET-netpass", "root_folder_id": "root",
-                "ecc_private_key": "SECRET-ecc", "kyber_private_key": "SECRET-kyber",
-            },
-            "workspace": {
-                "id": "ws", "name": "Team", "token": "SECRET-wstoken", "bucket": "wbkt",
-                "network_user": "nu", "network_pass": "SECRET-wspass",
-                "mnemonic": "SECRET-wsmnemonic", "root_folder_id": "wroot",
             },
         }))
         .unwrap();
@@ -885,8 +868,6 @@ mod exit_code_tests {
         assert!(!out.to_string().contains("SECRET"), "{out}");
         assert_eq!(out["user"]["email"], "a@b.c");
         assert_eq!(out["user"]["root_folder_id"], "root");
-        assert_eq!(out["workspace"]["id"], "ws");
-        assert_eq!(out["workspace"]["root_folder_id"], "wroot");
     }
 
     #[tokio::test]
@@ -935,12 +916,8 @@ mod whoami_error_tests {
     }
 
     #[test]
-    fn network_and_workspace_failures_are_not() {
+    fn network_failures_are_not() {
         assert!(!is_dead_session(&anyhow!("error sending request for url (https://x/)")));
-        assert!(!is_dead_session(&anyhow!("Your workspace session has expired.")));
-        assert!(!is_dead_session(&anyhow!(
-            "Your workspace session has expired and could not be refreshed: error sending request"
-        )));
     }
 
     #[test]
@@ -959,13 +936,11 @@ mod root_guard_tests {
     use crate::paths;
 
     const ROOT: &str = "1f2e3d4c-0000-4000-8000-000000000001";
-    const WS_ROOT: &str = "1f2e3d4c-0000-4000-8000-000000000002";
 
     #[test]
     fn roots_and_sentinels_are_protected() {
-        let roots = [WS_ROOT, ROOT];
+        let roots = [ROOT];
         assert!(is_protected_root(ROOT, &roots));
-        assert!(is_protected_root(WS_ROOT, &roots));
         // A `--id` is passed through verbatim.
         assert!(is_protected_root(&format!("  {}\n", ROOT.to_uppercase()), &roots));
         assert!(is_protected_root(&paths::encode_virtual_root(ROOT), &roots));
@@ -976,7 +951,7 @@ mod root_guard_tests {
     fn ordinary_folders_are_not() {
         let roots = [ROOT, ""];
         assert!(!is_protected_root("1f2e3d4c-0000-4000-8000-000000000003", &roots));
-        // An empty root (no workspace / missing field) never matches anything.
+        // An empty root (missing field) never matches anything.
         assert!(!is_protected_root("", &[""]));
     }
 }

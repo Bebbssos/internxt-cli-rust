@@ -1,4 +1,4 @@
-//! WebDAV server mode. Serves an Internxt Drive (or active workspace) over
+//! WebDAV server mode. Serves an Internxt Drive over
 //! WebDAV so it can be mounted by any WebDAV client. Mirrors the observable
 //! behaviour of upstream/cli's `webdav` server (handlers, status codes, XML shape),
 //! but runs in the foreground as a normal command instead of as a pm2 service.

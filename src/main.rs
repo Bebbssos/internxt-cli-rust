@@ -38,7 +38,6 @@ mod versions;
 mod vpn;
 #[cfg(feature = "webdav")]
 mod webdav;
-mod workspaces;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
@@ -174,11 +173,11 @@ enum Commands {
     /// Display the current user logged into the Internxt CLI.
     ///
     /// `--json` reports the account's non-secret fields (email, bucket, root
-    /// folder, active workspace). The session token, mnemonic, private keys and
-    /// network password are left out unless `--show-secrets` is given.
+    /// folder). The session token, mnemonic and network password are left
+    /// out unless `--show-secrets` is given.
     Whoami {
-        /// Include the stored secrets (session token, decrypted mnemonic, private
-        /// keys, network credentials) in the `--json` output. Anyone who sees them
+        /// Include the stored secrets (session token, decrypted mnemonic, network
+        /// credentials) in the `--json` output. Anyone who sees them
         /// has full access to the account and its files.
         #[arg(long, default_value_t = false)]
         show_secrets: bool,
@@ -233,7 +232,7 @@ enum Commands {
     /// subtree, so this never walks or downloads anything.
     Du {
         /// Folder to measure: a Drive path (e.g. `/Documents`) or a folder
-        /// uuid. Omit for the account (or workspace) root.
+        /// uuid. Omit for the account root.
         folder: Option<String>,
         /// Break the total down by direct subfolder, largest first. Costs one
         /// extra request per subfolder.
@@ -276,8 +275,7 @@ enum Commands {
     /// Fuzzy-search your whole Drive by name, best matches first.
     ///
     /// New — no official equivalent (this is the endpoint behind drive-web's
-    /// search box). Workspace-aware: with a workspace active it searches that
-    /// workspace's drive.
+    /// search box).
     #[command(alias = "find")]
     Search(SearchArgs),
     /// Create a folder in your Internxt Drive.
@@ -325,15 +323,6 @@ enum Commands {
     /// Move a folder to the trash (or permanently delete with --permanent).
     #[command(hide = true)]
     DeleteFolder(DeleteFolderArgs),
-    /// List the workspaces you belong to.
-    #[command(hide = true)]
-    WorkspacesList(WorkspacesListArgs),
-    /// Set the active workspace for subsequent commands.
-    #[command(hide = true)]
-    WorkspacesUse(WorkspacesUseArgs),
-    /// Unset the active workspace (operate within your personal drive space).
-    #[command(hide = true)]
-    WorkspacesUnset,
     /// One-way sync: make a remote Drive folder match a local folder (push).
     #[command(hide = true)]
     SyncUp {
@@ -377,7 +366,7 @@ enum Commands {
 
         // ---- shared ----
         /// Drive folder uuid to expose as the root of every backend. Omit for
-        /// the account / workspace root. Mutually exclusive with --path.
+        /// the account root. Mutually exclusive with --path.
         #[arg(short = 'i', long)]
         folder_uuid: Option<String>,
         /// Drive path to expose as the root of every backend, alternative to
@@ -668,7 +657,7 @@ enum Commands {
     // ---- space-form topic groups ----
     //
     // These are the primary, documented command surface (`upload file`, `trash
-    // folder`, `workspaces use`, ...). The flat hyphenated variants above (e.g.
+    // folder`, `create folder`, ...). The flat hyphenated variants above (e.g.
     // `UploadFile`, `TrashFolder`) are kept only as hidden compatibility
     // aliases — they still parse (matches the official oclif-based CLI, which
     // accepts both `upload-file` and `upload file`), but are hidden from
@@ -696,11 +685,6 @@ enum Commands {
     /// Delete a file or folder (see `delete file|folder`, `delete permanently file|folder`).
     #[command(subcommand)]
     Delete(DeleteCmd),
-    /// Manage workspaces (see `workspaces list|use|unset`, and the read-only
-    /// admin views `workspaces info|members|teams|usage|invitations`, which have
-    /// no official equivalent).
-    #[command(subcommand)]
-    Workspaces(WorkspacesCmd),
     /// One-way sync (see `sync up` / `sync down`).
     #[command(subcommand)]
     Sync(SyncCmd),
@@ -1507,44 +1491,6 @@ enum DeleteCmd {
     Permanently(DeletePermanentlyCmd),
 }
 
-#[derive(clap::Args)]
-struct WorkspacesListArgs {
-    /// Display additional information (owner, address, created at).
-    #[arg(short, long, default_value_t = false)]
-    extended: bool,
-}
-
-#[derive(clap::Args)]
-struct WorkspacesUseArgs {
-    /// The workspace to activate: its id, its name, or the number of its row in
-    /// `workspaces list`.
-    #[arg(short = 'i', long, conflicts_with = "personal")]
-    id: Option<String>,
-    /// Switch back to your personal drive space (unset the active workspace).
-    #[arg(short, long, default_value_t = false)]
-    personal: bool,
-}
-
-/// The workspace an admin view reads, shared by `info`/`members`/`teams`/`usage`.
-#[derive(clap::Args)]
-struct WorkspaceTargetArgs {
-    /// The workspace to inspect: its id, its name, or the number of its row in
-    /// `workspaces list`. Defaults to the active workspace.
-    #[arg(value_name = "WORKSPACE")]
-    workspace: Option<String>,
-}
-
-#[derive(clap::Args)]
-struct WorkspacesInvitationsArgs {
-    /// Maximum number of invitations to return. The server rejects anything
-    /// above 25.
-    #[arg(short, long, default_value_t = 25, value_parser = clap::value_parser!(u32).range(1..=25))]
-    limit: u32,
-    /// Number of invitations to skip (for paging).
-    #[arg(short, long, default_value_t = 0)]
-    offset: u32,
-}
-
 #[derive(Subcommand)]
 enum AccountsCmd {
     /// List every Internxt account currently logged in on this machine.
@@ -1555,29 +1501,6 @@ enum AccountsCmd {
         #[arg(short, long)]
         email: Option<String>,
     },
-}
-
-#[derive(Subcommand)]
-enum WorkspacesCmd {
-    /// List the workspaces you belong to.
-    List(WorkspacesListArgs),
-    /// Set the active workspace for subsequent commands.
-    Use(WorkspacesUseArgs),
-    /// Unset the active workspace (operate within your personal drive space).
-    Unset,
-    /// Show a workspace's details, and any workspace still awaiting setup.
-    /// New — no official equivalent.
-    Info(WorkspaceTargetArgs),
-    /// List a workspace's members. New — no official equivalent.
-    Members(WorkspaceTargetArgs),
-    /// List a workspace's teams. New — no official equivalent.
-    Teams(WorkspaceTargetArgs),
-    /// Show a workspace's space usage, and your own share of it.
-    /// New — no official equivalent.
-    Usage(WorkspaceTargetArgs),
-    /// List workspace invitations awaiting your response.
-    /// New — no official equivalent.
-    Invitations(WorkspacesInvitationsArgs),
 }
 
 #[derive(Subcommand)]
@@ -2086,14 +2009,6 @@ async fn do_delete_permanently_folder(args: DeletePermanentlyFolderArgs) -> Resu
     drive_ops::delete_permanently_folder(&id).await
 }
 
-async fn do_workspaces_list(args: WorkspacesListArgs) -> Result<()> {
-    workspaces::list(args.extended).await
-}
-
-async fn do_workspaces_use(args: WorkspacesUseArgs) -> Result<()> {
-    workspaces::use_workspace(args.id.as_deref(), args.personal).await
-}
-
 #[tokio::main]
 async fn main() {
     // Load .env (if present) before parsing args/env, so IXR_* vars can live
@@ -2231,9 +2146,6 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::DeletePermanentlyFolder(args) => do_delete_permanently_folder(args).await?,
         Commands::DeleteFile(args) => do_delete_file(args).await?,
         Commands::DeleteFolder(args) => do_delete_folder(args).await?,
-        Commands::WorkspacesList(args) => do_workspaces_list(args).await?,
-        Commands::WorkspacesUse(args) => do_workspaces_use(args).await?,
-        Commands::WorkspacesUnset => workspaces::unset().await?,
         Commands::SyncUp {
             local,
             remote,
@@ -2629,18 +2541,6 @@ async fn run(cli: Cli) -> Result<()> {
                 DeletePermanentlyCmd::File(args) => do_delete_permanently_file(args).await?,
                 DeletePermanentlyCmd::Folder(args) => do_delete_permanently_folder(args).await?,
             },
-        },
-        Commands::Workspaces(cmd) => match cmd {
-            WorkspacesCmd::List(args) => do_workspaces_list(args).await?,
-            WorkspacesCmd::Use(args) => do_workspaces_use(args).await?,
-            WorkspacesCmd::Unset => workspaces::unset().await?,
-            WorkspacesCmd::Info(args) => workspaces::info(args.workspace.as_deref()).await?,
-            WorkspacesCmd::Members(args) => workspaces::members(args.workspace.as_deref()).await?,
-            WorkspacesCmd::Teams(args) => workspaces::teams(args.workspace.as_deref()).await?,
-            WorkspacesCmd::Usage(args) => workspaces::usage(args.workspace.as_deref()).await?,
-            WorkspacesCmd::Invitations(args) => {
-                workspaces::invitations(args.limit, args.offset).await?
-            }
         },
         Commands::Sync(cmd) => match cmd {
             SyncCmd::Up {

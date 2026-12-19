@@ -38,7 +38,6 @@ scratch.
 | `IXR_PASSWORD` | yes (first start only) | Auto-login password. Only needed until a session is stored in the credentials volume. |
 | `IXR_TWOFACTORCODE` | if 2FA enabled | A live 6-digit TOTP code — only useful when you start the container within that code's ~30s window. |
 | `IXR_OTPTOKEN` | if 2FA enabled (preferred) | The TOTP *secret* instead of a code — `ixr` derives a fresh code itself, so it works on every (re)start, not just a 30s window. |
-| `IXR_WORKSPACE_ID` | no | Route this container at a workspace instead of the personal Drive. Never persisted. |
 | `IXR_NO_PERSIST` | no | Set to any value to skip writing the session to disk at all — every start re-authenticates from scratch. Mainly for one-shot/CI containers that shouldn't leave a session behind. |
 
 Don't confuse these with `ixr`'s own `--features dotenv` `.env` loading — that
@@ -77,7 +76,6 @@ services:
       IXR_PASSWORD: ${IXR_PASSWORD}
       # IXR_TWOFACTORCODE: ${IXR_TWOFACTORCODE}
       IXR_OTPTOKEN: ${IXR_OTPTOKEN}
-      # IXR_WORKSPACE_ID: ${IXR_WORKSPACE_ID}
       # IXR_NO_PERSIST: "1"
     volumes:
       # Credentials + generated SFTP host key live here; without this

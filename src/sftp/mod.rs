@@ -1,5 +1,4 @@
-//! SFTP server mode. Serves an Internxt Drive (or active workspace, or a chosen
-//! subfolder) as an SFTP share, reachable with `sftp`, `scp -s`, WinSCP,
+//! SFTP server mode. Serves an Internxt Drive (or a chosen subfolder) as an SFTP share, reachable with `sftp`, `scp -s`, WinSCP,
 //! FileZilla, or a `sshfs` mount.
 //!
 //! Runs in the foreground like the other `serve` backends: it binds, then blocks

@@ -23,8 +23,9 @@
 >     - folder create already adopts a folder made by a racing request
 >     - PUT already replaces the file in place
 >     - an unread request body already closes the connection (hyper)
-> - **Decided:** item 4, keep workspaces as an ixr-only feature; the README and
->   CLAUDE.md say so.
+> - **Decided:** item 4, first kept workspaces as an ixr-only feature; later
+>   reversed — workspaces are now removed from ixr and internxt-core (option (c)),
+>   with `IXR_WORKSPACE_ID` rejected rather than ignored.
 > - **Not done:**
 >   - **Item 9, SSO bind:** dropped. Upstream still listens on all interfaces; only its
 >     redirect is fixed to `127.0.0.1`. Binding loopback by default would break
@@ -136,6 +137,8 @@ Options:
   `x-internxt-workspace` header).
 
 Recommendation: (a) now, revisit if the workspace offset endpoints start failing.
+
+**Superseded:** (c) was chosen later — workspaces are removed from ixr and internxt-core.
 
 ### 5. `upload-file --overwrite` / `-o` (cli + core)
 If a same-named file exists in the destination, upstream replaces it in place instead of creating a
