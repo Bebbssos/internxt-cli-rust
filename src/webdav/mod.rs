@@ -9,6 +9,7 @@
 mod cache;
 mod etag;
 mod handlers;
+mod precondition;
 mod proppatch;
 mod resource;
 mod xml;
@@ -317,6 +318,19 @@ pub(crate) fn now_rfc3339() -> String {
 /// Root request dispatcher: authenticates then routes by HTTP method (including
 /// the WebDAV verbs axum's normal routing can't match).
 async fn dispatch(State(ctx): State<Arc<Ctx>>, req: Request) -> Response {
+    let host = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
+    if !host_allowed(&ctx.config.host, host) {
+        let resp = AppError::new(
+            StatusCode::MISDIRECTED_REQUEST,
+            "Unexpected Host header for a server bound to loopback.",
+        )
+        .into_response();
+        return resp;
+    }
     if let Some(resp) = check_auth(&ctx, &req) {
         return resp;
     }
@@ -385,6 +399,34 @@ async fn dispatch(State(ctx): State<Arc<Ctx>>, req: Request) -> Response {
         }
     }
     resp
+}
+
+/// DNS-rebinding guard. A server bound to loopback is reachable by any web
+/// page in the user's browser once the page's own hostname is re-resolved to
+/// 127.0.0.1 — and with no auth configured it would read and change the
+/// Drive. The browser still sends the page's hostname as `Host`, so on a
+/// loopback bind only loopback spellings (and the bind host itself) are
+/// accepted; the port isn't compared (a local reverse proxy may forward its
+/// own). Binding a non-loopback address is an explicit opt-in to network
+/// access under any name, so no check applies there. A request without a
+/// `Host` (HTTP/1.0) isn't from a browser and passes.
+fn host_allowed(bind_host: &str, host: Option<&str>) -> bool {
+    let bind = bind_host.trim_start_matches('[').trim_end_matches(']');
+    let bind_is_loopback = bind.eq_ignore_ascii_case("localhost")
+        || bind.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    let Some(host) = host else { return true };
+    if !bind_is_loopback {
+        return true;
+    }
+    // Strip the port: `[v6]:port` or `name:port`.
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map_or(host, |(h, _)| h),
+    };
+    let name = name.trim_end_matches('.');
+    name.eq_ignore_ascii_case("localhost")
+        || name.eq_ignore_ascii_case(bind)
+        || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Enforce optional HTTP Basic auth. Returns `Some(401)` when the request is
@@ -512,6 +554,24 @@ mod tests {
         let a = AppError::from(e);
         let retry = a.headers.iter().find(|(n, _)| *n == "Retry-After").map(|(_, v)| v.clone());
         (a.status.as_u16(), retry)
+    }
+
+    #[test]
+    fn host_check_blocks_rebinding_on_loopback_only() {
+        for ok in ["127.0.0.1:3005", "localhost:3005", "LOCALHOST", "[::1]:3005", "127.0.0.1", "localhost.:1"] {
+            assert!(host_allowed("127.0.0.1", Some(ok)), "{ok}");
+        }
+        for bad in ["evil.example", "evil.example:3005", "127.0.0.1.evil.example", "[::2]:3005", ""] {
+            assert!(!host_allowed("127.0.0.1", Some(bad)), "{bad}");
+        }
+        assert!(host_allowed("localhost", Some("localhost:9")));
+        assert!(!host_allowed("::1", Some("evil.example")));
+        assert!(host_allowed("::1", Some("[::1]:9")));
+        // No Host at all (HTTP/1.0): not a browser.
+        assert!(host_allowed("127.0.0.1", None));
+        // A network bind opted into any name.
+        assert!(host_allowed("0.0.0.0", Some("evil.example")));
+        assert!(host_allowed("192.168.1.5", Some("nas.lan:3005")));
     }
 
     #[test]

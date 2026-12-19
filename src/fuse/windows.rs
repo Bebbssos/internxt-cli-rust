@@ -1021,6 +1021,20 @@ impl FileSystemInterface for InxtWinFs {
                     return Err(STATUS_DIRECTORY_NOT_EMPTY);
                 }
             }
+            // The snapshot above is the (possibly cached) listing from open
+            // time; re-check live before `cleanup` trashes the whole subtree.
+            let uuid = file_context.state.lock().unwrap().uuid.clone();
+            if !uuid.is_empty() {
+                let creds = self.inner.creds();
+                let api = DriveApi::for_credentials(&creds);
+                let has_children = self
+                    .rt
+                    .block_on(tree::folder_has_children(&api, &creds.token, &uuid, &self.inner.cache))
+                    .map_err(|e| err_status(&e))?;
+                if has_children {
+                    return Err(STATUS_DIRECTORY_NOT_EMPTY);
+                }
+            }
         }
         Ok(())
     }

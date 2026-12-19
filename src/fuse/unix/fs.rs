@@ -51,6 +51,7 @@ use internxt_core::api::DriveApi;
 use internxt_core::models::Credentials;
 use crate::serve::cache::FolderCache;
 use crate::serve::creds::SharedCreds;
+use crate::serve::read_stream::{ended_early, StreamFailure, DEAD_STREAM_RESTARTS};
 use crate::serve::recent_window::RecentWindow;
 use crate::serve::tree::{self, FileItem, FolderItem};
 
@@ -197,6 +198,9 @@ struct ReadStream {
     reader: DuplexStream,
     pos: u64,
     task: tokio::task::JoinHandle<()>,
+    /// Set by the producer if its download failed (the pipe then closes
+    /// short of the file's end).
+    failed: StreamFailure,
 }
 impl Drop for ReadStream {
     fn drop(&mut self) {
@@ -228,6 +232,8 @@ impl ReadHandle {
         let bucket = self.bucket.clone();
         let file_id = self.file_id.clone();
         let size = self.size;
+        let failed = StreamFailure::default();
+        let failed_tx = failed.clone();
         let task = rt.spawn(async move {
             let range = if start == 0 {
                 None
@@ -240,63 +246,101 @@ impl ReadHandle {
             .await
             {
                 crate::serve::log::warn(&format!("[mount] read stream error: {e:#}"));
+                let _ = failed_tx.set(format!("{e:#}"));
             }
             let _ = writer.shutdown().await;
         });
-        ReadStream { reader, pos: start, task }
+        ReadStream { reader, pos: start, task, failed }
     }
 
     async fn read_at(&self, rt: &RtHandle, offset: u64, size: usize) -> Result<Vec<u8>> {
+        self.read_at_with(offset, size, |start| self.start_stream(rt, start)).await
+    }
+
+    /// [`Self::read_at`] with the stream starter injected, so tests can feed
+    /// it streams that die mid-file without touching the network.
+    async fn read_at_with(
+        &self,
+        offset: u64,
+        len: usize,
+        start_stream: impl Fn(u64) -> ReadStream,
+    ) -> Result<Vec<u8>> {
+        if self.file_id.is_empty() || offset >= self.size {
+            return Ok(Vec::new());
+        }
         // Fast path: fully served from recently-streamed bytes, whether or
         // not the live stream has since moved on — no network touched, no
         // stream restart, regardless of which way `offset` moved.
-        if let Some(buf) = self.recent.lock().await.read_full(offset, size) {
+        if let Some(buf) = self.recent.lock().await.read_full(offset, len) {
             return Ok(buf);
         }
 
         let mut guard = self.stream.lock().await;
-        // (Re)start when there is no stream, the offset is behind the cursor,
-        // or the forward gap is too big to cheaply skip over in-stream.
-        let restart = match &*guard {
-            Some(s) => offset < s.pos || offset - s.pos > MAX_FORWARD_SKIP,
-            None => true,
-        };
-        if restart {
-            *guard = Some(self.start_stream(rt, offset));
-        }
-        let stream = guard.as_mut().unwrap();
-
-        // Forward gap: discard bytes already downloaded to reach `offset`,
-        // but still remember them — a re-read of this exact gap a moment
-        // later (common while parsing a container index) then hits the fast
-        // path above instead of forcing yet another restart.
-        if offset > stream.pos {
-            let mut to_skip = offset - stream.pos;
-            let mut scratch = [0u8; 64 * 1024];
-            while to_skip > 0 {
-                let want = (to_skip as usize).min(scratch.len());
-                let n = stream.reader.read(&mut scratch[..want]).await?;
-                if n == 0 {
-                    break;
-                }
-                self.recent.lock().await.push(&scratch[..n], stream.pos);
-                to_skip -= n as u64;
-                stream.pos += n as u64;
-            }
-        }
-
-        let mut buf = vec![0u8; size];
+        let cap = (self.size - offset).min(len as u64) as usize;
+        let mut buf = vec![0u8; cap];
         let mut filled = 0;
-        while filled < size {
-            let n = stream.reader.read(&mut buf[filled..]).await?;
-            if n == 0 {
+        let mut restarts = 0;
+        loop {
+            // Next byte wanted: `offset`, or past what an earlier (dead)
+            // stream already delivered for this read. (Re)start when there is
+            // no stream, it is past `at`, or the forward gap is too big to
+            // cheaply skip over in-stream.
+            let at = offset + filled as u64;
+            let restart = match &*guard {
+                Some(s) => at < s.pos || at - s.pos > MAX_FORWARD_SKIP,
+                None => true,
+            };
+            if restart {
+                *guard = Some(start_stream(at));
+            }
+            let stream = guard.as_mut().unwrap();
+
+            // Forward gap: discard bytes already downloaded to reach `at`,
+            // but still remember them — a re-read of this exact gap a moment
+            // later (common while parsing a container index) then hits the
+            // fast path above instead of forcing yet another restart.
+            if at > stream.pos {
+                let mut to_skip = at - stream.pos;
+                let mut scratch = [0u8; 64 * 1024];
+                while to_skip > 0 {
+                    let want = (to_skip as usize).min(scratch.len());
+                    let n = stream.reader.read(&mut scratch[..want]).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    self.recent.lock().await.push(&scratch[..n], stream.pos);
+                    to_skip -= n as u64;
+                    stream.pos += n as u64;
+                }
+            }
+
+            if stream.pos == at {
+                while filled < cap {
+                    let n = stream.reader.read(&mut buf[filled..]).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                    stream.pos += n as u64;
+                }
+            }
+            if filled == cap {
                 break;
             }
-            filled += n;
+
+            // The pipe closed short of `size`: the download died mid-file.
+            // Never pass that off as EOF (a short/empty read below `size`
+            // reads as a truncated file) — drop the dead stream, restart once
+            // from where it stopped, then fail the read.
+            let why = ended_early(stream.pos, self.size, &stream.failed);
+            *guard = None;
+            if restarts == DEAD_STREAM_RESTARTS {
+                return Err(anyhow!(why));
+            }
+            restarts += 1;
+            crate::serve::log::warn(&format!("[mount] {why}; restarting"));
         }
-        buf.truncate(filled);
         self.recent.lock().await.push(&buf, offset);
-        stream.pos += filled as u64;
         Ok(buf)
     }
 }
@@ -355,6 +399,23 @@ impl WriteHandle {
             }
         }
         *done = true;
+        Ok(())
+    }
+
+    /// Truncate/extend the buffer to `sz` and mark it unsaved. Truncating to
+    /// zero needs none of the old content, so it skips materializing it.
+    async fn set_size(&self, sz: u64) -> Result<()> {
+        if sz == 0 {
+            *self.materialized.lock().await = true;
+        } else {
+            self.ensure_materialized().await?;
+        }
+        {
+            let f = self.file.lock().await;
+            f.set_len(sz).await?;
+        }
+        self.size.store(sz, Ordering::SeqCst);
+        self.dirty.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -497,19 +558,30 @@ impl Inner {
     /// Intern (or refresh) a child under `parent_ino`, returning its inode.
     fn intern(&self, parent_ino: u64, mut nd: NodeData) -> u64 {
         nd.parent = parent_ino;
+        // Taken before the inode lock (never nest the two): inodes with an
+        // open write handle, whose content is the handle's, not the listing's.
+        let open_writes = self.open_write_inodes();
         let mut t = self.inodes.lock().unwrap();
         let key = (parent_ino, nd.name.clone());
         if let Some(&ino) = t.by_parent_name.get(&key) {
             if let Some(existing) = t.map.get_mut(&ino) {
-                // Refresh mutable metadata; keep the stable inode.
-                existing.uuid = nd.uuid;
+                // Refresh mutable metadata; keep the stable inode. While a
+                // write handle is open the Drive listing describes the content
+                // from before its writes: taking its size would move an
+                // O_APPEND writer's next offset back (overwriting what it just
+                // wrote), and its uuid/file_id would point reads and the
+                // eventual replace at an entry the handle's upload supersedes.
+                // `finalize_write` updates them when the upload lands.
+                if !open_writes.contains(&ino) {
+                    existing.uuid = nd.uuid;
+                    existing.size = nd.size;
+                    existing.bucket = nd.bucket;
+                    existing.file_id = nd.file_id;
+                    existing.updated_at = nd.updated_at;
+                }
                 existing.kind = nd.kind;
-                existing.size = nd.size;
-                existing.bucket = nd.bucket;
-                existing.file_id = nd.file_id;
                 existing.file_type = nd.file_type;
                 existing.plain_name = nd.plain_name;
-                existing.updated_at = nd.updated_at;
                 existing.parent_uuid = nd.parent_uuid;
             }
             return ino;
@@ -548,6 +620,14 @@ impl Inner {
             }
         }
         t.by_parent_name.insert((new_parent, new_name.to_string()), ino);
+    }
+
+    /// Whether directory `dir` holds a file created here that isn't on Drive
+    /// yet (no uuid: still open, or its upload hasn't finished) — a child the
+    /// Drive listing can't show, but that `ls` does.
+    fn has_pending_child(&self, dir: u64) -> bool {
+        let t = self.inodes.lock().unwrap();
+        t.map.values().any(|nd| nd.parent == dir && nd.kind == NodeKind::File && nd.uuid.is_empty())
     }
 
     /// Drop an inode and its parent-name index entry.
@@ -626,16 +706,28 @@ impl Inner {
         Ok(entries)
     }
 
+    /// The size to report for `ino`: an open write handle's buffer is the
+    /// freshest content (it may hold writes not uploaded yet), else the node's.
+    fn effective_size(&self, ino: u64, nd: &NodeData) -> u64 {
+        if nd.kind != NodeKind::File {
+            return nd.size;
+        }
+        self.find_write_handle(ino)
+            .map(|wh| wh.size.load(Ordering::SeqCst))
+            .unwrap_or(nd.size)
+    }
+
     fn attr(&self, ino: u64, nd: &NodeData) -> FileAttr {
         let time = parse_time(&nd.updated_at);
         let (kind, perm, nlink) = match nd.kind {
             NodeKind::Dir => (FileType::Directory, 0o755, 2),
             NodeKind::File => (FileType::RegularFile, 0o644, 1),
         };
+        let size = self.effective_size(ino, nd);
         FileAttr {
             ino: INodeNo(ino),
-            size: nd.size,
-            blocks: nd.size.div_ceil(512),
+            size,
+            blocks: size.div_ceil(512),
             atime: time,
             mtime: time,
             ctime: time,
@@ -674,6 +766,19 @@ impl Inner {
                 Handle::Write(wh) if wh.ino == ino => Some(wh.clone()),
                 _ => None,
             })
+    }
+
+    /// Inodes that currently have an open write handle.
+    fn open_write_inodes(&self) -> std::collections::HashSet<u64> {
+        self.handles
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|h| match h.as_ref() {
+                Handle::Write(wh) => Some(wh.ino),
+                _ => None,
+            })
+            .collect()
     }
 
     fn take_handle(&self, fh: u64) -> Option<Arc<Handle>> {
@@ -795,6 +900,47 @@ impl Inner {
             Some(r)
         } else {
             None
+        }
+    }
+
+    /// A size change with no open write handle (a path-based `truncate(2)`).
+    /// Drive has no partial update, so the file is rewritten through a
+    /// one-shot write handle — the same path as open + ftruncate + close —
+    /// serialized behind the inode's pending-upload lock like every other
+    /// upload. An unchanged size is a no-op.
+    async fn truncate_unopened(&self, ino: u64, sz: u64) -> std::result::Result<(), Errno> {
+        let lock = self.begin_pending_upload(ino);
+        let guard = lock.lock().await;
+        let result = self.truncate_unopened_locked(ino, sz).await;
+        drop(guard);
+        self.end_pending_upload(ino, &lock);
+        result
+    }
+
+    async fn truncate_unopened_locked(&self, ino: u64, sz: u64) -> std::result::Result<(), Errno> {
+        let nd = self.node(ino).ok_or(Errno::ENOENT)?;
+        if nd.kind != NodeKind::File {
+            return Err(Errno::EISDIR);
+        }
+        if nd.size == sz {
+            return Ok(());
+        }
+        if self.config.read_only || tree::is_virtual(&nd.parent_uuid) {
+            return Err(Errno::EROFS);
+        }
+        if self.upload_limit.check(sz).is_err() {
+            return Err(Errno::EFBIG);
+        }
+        let wh = Arc::new(make_write_handle(self, ino, &nd, 0).await.map_err(|e| errno(&e))?);
+        wh.set_size(sz).await.map_err(|e| errno(&e))?;
+        match self.upload_if_dirty_locked(&wh).await {
+            Some(Err(e)) => {
+                // Reported to the caller right here; don't also fail the
+                // next read-only open() for it (see `failed_upload`).
+                self.take_failed_upload(ino);
+                Err(errno(&e))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -1036,29 +1182,18 @@ impl Filesystem for InxtFs {
                     })
                     .or_else(|| inner.find_write_handle(ino.0));
                 if let Some(wh) = wh {
-                    let res: Result<()> = async {
-                        if sz == 0 {
-                            *wh.materialized.lock().await = true;
-                        } else {
-                            wh.ensure_materialized().await?;
-                        }
-                        {
-                            let f = wh.file.lock().await;
-                            f.set_len(sz).await?;
-                        }
-                        wh.size.store(sz, Ordering::SeqCst);
-                        wh.dirty.store(true, Ordering::SeqCst);
-                        Ok(())
+                    if inner.upload_limit.check(sz).is_err() {
+                        reply.error(Errno::EFBIG);
+                        return;
                     }
-                    .await;
-                    if let Err(e) = res {
+                    if let Err(e) = wh.set_size(sz).await {
                         reply.error(errno(&e));
                         return;
                     }
                     inner.set_node_size(ino.0, sz);
-                } else {
-                    // No open handle: reflect the size in our metadata only.
-                    inner.set_node_size(ino.0, sz);
+                } else if let Err(e) = inner.truncate_unopened(ino.0, sz).await {
+                    reply.error(e);
+                    return;
                 }
             }
             match inner.node(ino.0) {
@@ -1423,10 +1558,13 @@ impl Filesystem for InxtFs {
         //   inherited it (`(cmd1; cmd2) > f`) would otherwise each re-upload
         //   the whole file so far as they exit; release covers whatever they
         //   wrote last;
-        // - not for a new file that is still empty — a shell redirect closes
-        //   its original descriptor (after dup2) before writing anything, and
-        //   that would create an empty entry first (which free plans reject).
-        //   Release creates it if it really stays empty.
+        // - not while the content is empty — a shell redirect (`> f`) closes
+        //   its original descriptor (after dup2) before writing anything, so
+        //   that flush sees a new file still empty, or an existing one just
+        //   truncated to 0 by O_TRUNC. Uploading then would create an empty
+        //   entry first (which free plans reject), or replace the existing
+        //   one with an empty file under a new uuid, before the real content
+        //   follows. Release uploads it if it really stays empty.
         let req_pid = tgid(req.pid());
         let inner = self.inner.clone();
         self.rt.spawn(async move {
@@ -1434,10 +1572,7 @@ impl Filesystem for InxtFs {
                 Some(Handle::Write(wh)) => Some(wh.clone()),
                 _ => None,
             };
-            let wh = wh.filter(|wh| {
-                wh.opener_pid == req_pid
-                    && !(wh.size.load(Ordering::SeqCst) == 0 && wh.existing_uuid.lock().unwrap().is_none())
-            });
+            let wh = wh.filter(|wh| wh.opener_pid == req_pid && wh.size.load(Ordering::SeqCst) != 0);
             match wh {
                 Some(wh) => match inner.upload_if_dirty(&wh).await {
                     Some(Err(e)) => reply.error(errno(&e)),
@@ -1752,6 +1887,25 @@ impl Filesystem for InxtFs {
                 reply.error(Errno::ENOENT);
                 return;
             };
+            // POSIX rmdir only removes an empty directory. Trashing a folder
+            // takes its whole subtree, so check first: a child on Drive, or a
+            // file created here that hasn't been uploaded yet.
+            let dir_ino = inner.inodes.lock().unwrap().by_parent_name.get(&(parent.0, name.clone())).copied();
+            if dir_ino.is_some_and(|ino| inner.has_pending_child(ino)) {
+                reply.error(Errno::ENOTEMPTY);
+                return;
+            }
+            match tree::folder_has_children(&api, &creds.token, &f.uuid, &inner.cache).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    reply.error(Errno::ENOTEMPTY);
+                    return;
+                }
+                Err(e) => {
+                    reply.error(errno(&e));
+                    return;
+                }
+            }
             let res = if inner.config.delete_permanently {
                 api.delete_folder(&creds.token, &f.uuid).await
             } else {
@@ -2186,6 +2340,57 @@ mod tests {
         }
     }
 
+    /// A listing (lookup/readdir → `intern`) while a write handle is open must
+    /// not reset the node to Drive's pre-write size/uuid, and the attrs the
+    /// kernel gets must carry the handle's size: an O_APPEND writer's next
+    /// write goes to the kernel's i_size, so a stale size there overwrites
+    /// what it just wrote. Once the handle is gone the listing applies again.
+    #[tokio::test]
+    async fn listing_does_not_reset_a_file_open_for_writing() {
+        let inner = test_inner().await;
+        let name = "append.txt";
+        let base = NodeData { size: 5, ..file_node(ROOT_INO, name) };
+        let ino = inner.intern(ROOT_INO, base.clone());
+        let wh = make_write_handle(&inner, ino, &inner.node(ino).unwrap(), 0).await.unwrap();
+        let fh = inner.new_fh(Handle::Write(Arc::new(wh)));
+        // What `write` does after appending 4 bytes.
+        if let Some(Handle::Write(wh)) = inner.get_handle(fh).as_deref() {
+            wh.size.store(9, Ordering::SeqCst);
+            wh.dirty.store(true, Ordering::SeqCst);
+        }
+        inner.set_node_size(ino, 9);
+
+        let listed = NodeData { uuid: "uuid-2".to_string(), file_id: Some("file-2".to_string()), ..base.clone() };
+        assert_eq!(inner.intern(ROOT_INO, listed.clone()), ino);
+        let nd = inner.node(ino).unwrap();
+        assert_eq!(nd.size, 9, "the listing must not shrink a file with unsaved writes");
+        assert_eq!(nd.uuid, "uuid-1");
+        assert_eq!(nd.file_id.as_deref(), Some("file-1"));
+        // Attrs built from the listing's own data (lookup/readdirplus) too.
+        assert_eq!(inner.attr(ino, &listed).size, 9);
+
+        inner.take_handle(fh);
+        inner.intern(ROOT_INO, listed.clone());
+        let nd = inner.node(ino).unwrap();
+        assert_eq!((nd.size, nd.uuid.as_str()), (5, "uuid-2"), "no open handle: the listing is the truth");
+        assert_eq!(inner.attr(ino, &listed).size, 5);
+    }
+
+    /// rmdir must count a file created in the directory but not uploaded yet
+    /// (no uuid) as a child: Drive's listing can't show it, `ls` does.
+    #[tokio::test]
+    async fn pending_file_makes_its_directory_non_empty() {
+        let inner = test_inner().await;
+        let dir = inner.intern(ROOT_INO, NodeData { kind: NodeKind::Dir, ..file_node(ROOT_INO, "d") });
+        inner.intern(dir, file_node(dir, "uploaded"));
+        assert!(!inner.has_pending_child(dir), "a file already on Drive is the listing's to report");
+        let pending = inner.intern(dir, NodeData { uuid: String::new(), ..file_node(dir, "new") });
+        assert!(inner.has_pending_child(dir));
+        assert!(!inner.has_pending_child(ROOT_INO), "only direct children count");
+        inner.remove_node(pending);
+        assert!(!inner.has_pending_child(dir));
+    }
+
     /// Regression test for the silent-write-failure bug: `release()`'s
     /// `finalize_write` runs after the writer's `close()` has already
     /// returned success (see the module doc comment and `pending_uploads`),
@@ -2256,5 +2461,47 @@ mod tests {
             inner.node(ino).unwrap().failed_upload.is_some(),
             "intern()'s metadata refresh must not clear a pending failed_upload flag"
         );
+    }
+
+    /// A download that dies mid-file restarts once from where it stopped; one
+    /// that keeps dying is an error, never a short/empty (EOF) read below the
+    /// file's size; a healthy stream still reads to EOF.
+    #[tokio::test]
+    async fn dead_read_stream_is_not_eof() {
+        use crate::serve::read_stream::FakeDownloads;
+        let reader = |size: u64| ReadHandle {
+            file_id: "file".into(),
+            bucket: String::new(),
+            mnemonic: String::new(),
+            net_user: String::new(),
+            net_pass: String::new(),
+            size,
+            stream: tokio::sync::Mutex::new(None),
+            recent: tokio::sync::Mutex::new(RecentWindow::new(0)),
+        };
+        let start = |dl: &FakeDownloads, at: u64| {
+            let (reader, task, failed) = dl.start(at);
+            ReadStream { reader, pos: at, task, failed }
+        };
+
+        let dl = FakeDownloads::new(600_000, &[100_000]);
+        let rs = reader(600_000);
+        let got = rs.read_at_with(0, 600_000, |at| start(&dl, at)).await.unwrap();
+        assert_eq!(got, *dl.data);
+        assert_eq!(*dl.starts.lock().unwrap(), vec![0, 100_000]);
+
+        let dl = FakeDownloads::new(600_000, &[100_000; 8]);
+        let rs = reader(600_000);
+        let err = rs.read_at_with(0, 200_000, |at| start(&dl, at)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("simulated network drop"), "{err:#}");
+        assert!(rs.read_at_with(100_000, 4096, |at| start(&dl, at)).await.is_err());
+
+        let dl = FakeDownloads::new(300_000, &[]);
+        let rs = reader(300_000);
+        let got = rs.read_at_with(299_990, 4096, |at| start(&dl, at)).await.unwrap();
+        assert_eq!(got, dl.data[299_990..]);
+        let got = rs.read_at_with(0, 1000, |at| start(&dl, at)).await.unwrap();
+        assert_eq!(got, dl.data[..1000]);
+        assert!(rs.read_at_with(300_000, 4096, |at| start(&dl, at)).await.unwrap().is_empty());
     }
 }

@@ -9,6 +9,7 @@ pub mod cache;
 // keeps working unchanged.
 pub(crate) use crate::session_creds as creds;
 pub mod log;
+pub mod read_stream;
 pub mod recent_window;
 #[cfg(any(
     feature = "webdav",
