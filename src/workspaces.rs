@@ -179,11 +179,23 @@ pub(crate) fn resolve_workspace_id(workspaces: &[Value], selector: &str) -> Resu
     }
 }
 
+/// `workspaces use|unset` exist only to store a selection; under no-persist
+/// that can't happen, so refuse rather than pretend it did.
+fn ensure_persistable() -> Result<()> {
+    if auth::no_persist() {
+        return Err(anyhow!(
+            "IXR_NO_PERSIST is set, so a workspace selection can't be stored. Set IXR_WORKSPACE_ID=<id> to use a workspace for a single invocation instead."
+        ));
+    }
+    Ok(())
+}
+
 pub async fn use_workspace(id: Option<&str>, personal: bool) -> Result<()> {
     if personal {
         return unset().await;
     }
-    let mut creds = auth::get_auth_details().await?;
+    ensure_persistable()?;
+    let creds = auth::get_auth_details().await?;
     let resp = DriveApi::new().get_workspaces(&creds.token).await?;
     let workspaces = available_workspaces(&resp);
 
@@ -199,8 +211,8 @@ pub async fn use_workspace(id: Option<&str>, personal: bool) -> Result<()> {
         "bucket": context.bucket,
         "rootFolderId": context.root_folder_id,
     });
-    creds.workspace = Some(context);
-    auth::save_credentials(&creds)?;
+    // This account's entry only: under `IXR_USER` it needn't be the active one.
+    auth::set_account_workspace(&creds.user.email, Some(context))?;
 
     output::emit(
         &format!(
@@ -246,9 +258,9 @@ fn select_workspace_id(workspaces: &[Value]) -> Result<String> {
 }
 
 pub async fn unset() -> Result<()> {
-    let mut creds = auth::get_auth_details().await?;
-    creds.workspace = None;
-    auth::save_credentials(&creds)?;
+    ensure_persistable()?;
+    let creds = auth::get_auth_details().await?;
+    auth::set_account_workspace(&creds.user.email, None)?;
     output::emit(
         "✓ Personal drive space selected successfully.",
         json!({ "success": true, "message": "Personal drive space selected successfully." }),

@@ -130,6 +130,26 @@ fn hit_json(hit: &SearchResult) -> Value {
     })
 }
 
+/// The trimmed search term, or a client-side error for one the endpoint can't
+/// take. The term travels as one URL path segment (`/fuzzy/{query}`): core
+/// percent-encodes everything else (`/ ? # %` included), but `.` stays literal
+/// (and `%2E` would count as a dot too under the WHATWG URL rules), so a term
+/// that is exactly `.` or `..` is eaten as a dot-segment and the request hits
+/// `/fuzzy/` or the API root (a confusing 404).
+fn check_query(query: &str) -> Result<&str> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(anyhow!("Provide something to search for."));
+    }
+    if query == "." || query == ".." {
+        return Err(anyhow!(
+            "Cannot search for '{query}' on its own: the search API can't take it. \
+             Search for a longer part of the name instead."
+        ));
+    }
+    Ok(query)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn search(
     query: &str,
@@ -141,10 +161,7 @@ pub async fn search(
     offset: Option<u32>,
     extended: bool,
 ) -> Result<()> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Err(anyhow!("Provide something to search for."));
-    }
+    let query = check_query(query)?;
 
     let filters = SearchFilters {
         offset,
@@ -215,6 +232,17 @@ pub async fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot_segment_and_empty_queries_are_refused_client_side() {
+        for q in ["", "   ", ".", "..", " .. "] {
+            assert!(check_query(q).is_err(), "{q:?}");
+        }
+        assert_eq!(check_query(" fav ").unwrap(), "fav");
+        for q in ["...", ".txt", "a/..", "a?b", "a#b", "50%"] {
+            assert_eq!(check_query(q).unwrap(), q);
+        }
+    }
 
     fn hit(v: Value) -> SearchResult {
         serde_json::from_value(v).unwrap()

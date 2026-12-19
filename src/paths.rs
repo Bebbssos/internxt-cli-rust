@@ -23,6 +23,7 @@
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+use std::path::{Component, Path, PathBuf};
 
 use crate::auth;
 use crate::output;
@@ -126,6 +127,22 @@ async fn list_children(
     }
 }
 
+/// The file in `files` a path's last component `comp` names: the one whose
+/// display name is exactly `comp`, or failing that the one an upload of a
+/// local file named `comp` would have created — `foo.` is stored as plain
+/// `foo` with no type (see [`split_file_name`]), so `/dir/foo.` has to find
+/// it. That second match compares the stored `plainName`/`type` pair, not the
+/// joined name: `x.txt.` uploads as plain `x.txt` with no type, which is not
+/// the file `x` + `txt`, so it must not resolve to `x.txt`. Case-sensitive.
+fn find_file<'a>(files: &'a [Value], comp: &str) -> Option<&'a Value> {
+    files.iter().find(|f| file_display_name(f) == comp).or_else(|| {
+        let (plain, ftype) = split_file_name(comp);
+        files
+            .iter()
+            .find(|f| str_field(f, "plainName") == plain && str_field(f, "type") == ftype)
+    })
+}
+
 /// A path resolved to a concrete Drive item.
 pub struct Resolved {
     pub uuid: String,
@@ -173,7 +190,7 @@ async fn walk_components(
         // Last component may be a file when a file is acceptable.
         if i == last && expect != Expect::Folder {
             let files = list_files(api, token, &current).await?;
-            if let Some(f) = files.iter().find(|f| &file_display_name(f) == comp) {
+            if let Some(f) = find_file(&files, comp) {
                 return Ok(Resolved {
                     uuid: str_field(f, "uuid"),
                     is_folder: false,
@@ -256,6 +273,16 @@ fn meta_path(comps: &[String]) -> String {
 /// exactly what the walk matches via [`file_display_name`], so the two agree
 /// on the same spelling.
 ///
+/// The server's path lookup is lenient about the last component — live, with
+/// only `x.txt` in a folder, `/dir/x.txt ` (trailing space) answered with
+/// `x.txt`, and `/dir/foo. ` with `foo` — so a hit only counts when the item's
+/// own name is exactly the last component as typed (case-sensitive, like the
+/// walk); anything else goes to the walk, which gives the authoritative answer
+/// (not found, or the `foo.` → `foo` upload mapping in [`find_file`]). Earlier
+/// components were found to be matched strictly (`/dir /x.txt`, `/DIR/x.txt`
+/// and `/dir./x.txt` are 404s), and the response carries nothing about them
+/// to check against without further requests.
+///
 /// `None` also covers a definite 404, not just an unexpected failure: the walk
 /// names the component that is actually missing (`No such folder 'b' at path:
 /// /a/b/c`) and can tell "missing" from "that's a folder, not a file", neither
@@ -271,6 +298,7 @@ async fn resolve_via_meta(api: &DriveApi, token: &str, path: &str, expect: Expec
     if comps.is_empty() {
         return None;
     }
+    let wanted = comps.last().map(String::as_str).unwrap_or_default();
     let path = meta_path(&comps);
     // Folders first when either kind will do: the walk matches a subfolder
     // before a subfile at every component, so a name that exists as both has
@@ -281,7 +309,10 @@ async fn resolve_via_meta(api: &DriveApi, token: &str, path: &str, expect: Expec
     if expect != Expect::File {
         match api.get_folder_by_path(token, &path).await {
             Ok(meta) if !meta.deleted && !meta.removed && !meta.uuid.is_empty() => {
-                return Some(Resolved { uuid: meta.uuid, is_folder: true })
+                if meta.plain_name.as_deref() != Some(wanted) {
+                    return None;
+                }
+                return Some(Resolved { uuid: meta.uuid, is_folder: true });
             }
             // Only a definite "no such folder" leaves room for the path to be
             // a file instead. Everything else — a transient failure, or a
@@ -296,8 +327,19 @@ async fn resolve_via_meta(api: &DriveApi, token: &str, path: &str, expect: Expec
         return None;
     }
     match api.get_file_by_path(token, &path).await {
-        Ok(file) if !file.uuid.is_empty() => Some(Resolved { uuid: file.uuid, is_folder: false }),
+        Ok(file) if !file.uuid.is_empty() && meta_file_name_is(&file, wanted) => {
+            Some(Resolved { uuid: file.uuid, is_folder: false })
+        }
         _ => None,
+    }
+}
+
+/// Whether a `?path=` file hit is named exactly `wanted` (plain name + type,
+/// joined the way every listing shows it). See [`resolve_via_meta`].
+fn meta_file_name_is(file: &internxt_core::models::DriveFileData, wanted: &str) -> bool {
+    match file.plain_name.as_deref() {
+        Some(plain) => join_file_name(plain, file.file_type.as_deref().unwrap_or("")) == wanted,
+        None => false,
     }
 }
 
@@ -585,6 +627,48 @@ pub async fn path_from_id(
     Ok((full, false))
 }
 
+/// Split a file name into the Drive `plainName` + `type` it is stored under —
+/// the one split every upload path uses (`upload file`/`folder`, `sync up`,
+/// `rename file`, the serve backends via `split_display_name`), so that
+/// [`join_file_name`] of the result is the name the file shows up under in a
+/// listing. A dotfile (`.bashrc`) and an all-dots name (`...`) keep their
+/// whole name; otherwise the split is at the last dot. A blank type is no
+/// type: the server stores a whitespace-only `type` as none (`x. ` uploads
+/// as `x`, checked live), so it's dropped here rather than left to differ.
+///
+/// The split does not round-trip for a name ending in a dot (or a dot and
+/// blanks): `foo.` is stored as `foo`, `a..` as `a.`. Anything matching local
+/// names against Drive listings must go through this split (see
+/// `sync::file_key`), not compare the raw local name.
+pub fn split_file_name(name: &str) -> (String, String) {
+    let p = Path::new(name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+    if stem.is_empty() || stem.chars().all(|c| c == '.') {
+        (name.to_string(), String::new())
+    } else if ext.trim().is_empty() {
+        (stem.to_string(), String::new())
+    } else {
+        (stem.to_string(), ext.to_string())
+    }
+}
+
+/// A Drive file's display name from its `plainName` + `type` — the inverse of
+/// [`split_file_name`] as far as one exists (an empty type adds no dot).
+pub fn join_file_name(plain: &str, file_type: &str) -> String {
+    if file_type.is_empty() {
+        plain.to_string()
+    } else {
+        format!("{plain}.{file_type}")
+    }
+}
+
+/// The name a local file named `name` ends up under on Drive once uploaded.
+pub fn drive_file_name(name: &str) -> String {
+    let (plain, file_type) = split_file_name(name);
+    join_file_name(&plain, &file_type)
+}
+
 /// Validate a value that is meant to be an opaque Drive item *name* (as opposed to
 /// a `/a/b` Drive *path*, which is what `resolve_path`/`components` above parse).
 /// Names must not contain `/`: Drive paths use it as the component separator (see
@@ -593,13 +677,86 @@ pub async fn path_from_id(
 /// derive a stored name from user input via those (filesystem-path) parsers must
 /// call this first, or a name like `"a/b"` silently gets truncated down to `"b"`
 /// while still reporting success as if the exact requested name was stored.
+///
+/// Also rejects the names no client can represent as a file or folder — empty,
+/// `.`, `..`, and anything with a NUL — which the server would otherwise accept
+/// and `download`/`sync down` would then have to skip (see [`local_component`]).
 pub fn validate_name(name: &str) -> Result<()> {
     if name.contains('/') {
         return Err(anyhow!(
             "Name '{name}' must not contain '/' (that's a path separator, not a valid Drive name)"
         ));
     }
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(anyhow!("'{name}' is not a valid Drive name"));
+    }
+    if name.contains('\0') {
+        return Err(anyhow!("Name {name:?} must not contain a NUL character"));
+    }
     Ok(())
+}
+
+/// Check that a *remote* Drive name can be used as exactly one component of a
+/// local path, returning it unchanged when it can.
+///
+/// Drive names are whatever the server accepted — and it accepts `..`, names
+/// with `/`, even absolute paths (via a rename, or from whoever owns a shared
+/// or workspace folder). Joined unchecked, `Path::join` walks up out of the
+/// target directory or, for an absolute name, replaces it outright. So every
+/// place a remote name becomes part of a local path goes through here (via
+/// [`join_local`] for multi-component relative paths), and an unsafe name is
+/// skipped with an error rather than mapped to something else: a mapped name
+/// would never match the remote one again, so `sync` would re-download it on
+/// every run and could collide with a real sibling of that name.
+///
+/// `\` counts as a separator on every platform, so a tree that's safe to
+/// download on Linux is safe on Windows too.
+pub fn local_component(name: &str) -> Result<&str> {
+    let why = if name.is_empty() {
+        Some("it is empty")
+    } else if name == "." || name == ".." {
+        Some("it refers to a directory, not a name")
+    } else if name.contains('/') || name.contains('\\') {
+        Some("it contains a path separator")
+    } else if name.contains('\0') {
+        Some("it contains a NUL character")
+    } else if cfg!(windows) && (name.contains(':') || name.ends_with('.') || name.ends_with(' ')) {
+        // A drive/stream prefix, or a name Win32 silently trims (`.. ` → `..`).
+        Some("it is not representable on Windows")
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        return Err(anyhow!("Name {name:?} is not safe as a local file name ({why})"));
+    }
+    // Whatever the platform's own path parser makes of it, it must be one plain
+    // component — not a root, prefix or `..`.
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(name),
+        _ => Err(anyhow!("Name {name:?} is not safe as a local file name (not a single path component)")),
+    }
+}
+
+/// Join a `/`-separated relative path built from remote names (the rel keys
+/// `sync`'s inventory uses) onto `root`, checking every component with
+/// [`local_component`] and that the result stays lexically inside `root`.
+/// Lexical on purpose: the path usually doesn't exist yet, so canonicalizing
+/// can't be relied on.
+pub fn join_local(root: &Path, rel: &str) -> Result<PathBuf> {
+    let mut out = root.to_path_buf();
+    if !rel.is_empty() {
+        for part in rel.split('/') {
+            out.push(local_component(part)?);
+        }
+    }
+    let inside = out
+        .strip_prefix(root)
+        .is_ok_and(|tail| tail.components().all(|c| matches!(c, Component::Normal(_))));
+    if !inside {
+        return Err(anyhow!("Refusing to write outside {}: {rel:?}", root.display()));
+    }
+    Ok(out)
 }
 
 /// `true` if `s` has the shape of a Drive uuid (8-4-4-4-12 hex).
@@ -799,6 +956,54 @@ mod tests {
         assert!(!is_blank_but_provided(Some("/a/b")));
     }
 
+    fn meta_file(plain: &str, ftype: Option<&str>) -> internxt_core::models::DriveFileData {
+        serde_json::from_value(json!({ "uuid": "u", "plainName": plain, "type": ftype })).unwrap()
+    }
+
+    #[test]
+    fn meta_hit_only_counts_when_its_name_is_exactly_the_one_asked_for() {
+        let x_txt = meta_file("x", Some("txt"));
+        assert!(meta_file_name_is(&x_txt, "x.txt"));
+        // What the server's lenient lookup hands back for these must not count.
+        for typed in ["x.txt ", "x.txt.", "x.txt  ", "x.TXT", "X.txt", "x"] {
+            assert!(!meta_file_name_is(&x_txt, typed), "{typed:?}");
+        }
+        let foo = meta_file("foo", None);
+        assert!(meta_file_name_is(&foo, "foo"));
+        assert!(meta_file_name_is(&meta_file("foo", Some("")), "foo"));
+        // `foo.` is left to the walk, which maps it (see `find_file`).
+        assert!(!meta_file_name_is(&foo, "foo."));
+        assert!(meta_file_name_is(&meta_file(".bashrc", None), ".bashrc"));
+    }
+
+    #[test]
+    fn find_file_prefers_the_exact_name_then_the_upload_mapping() {
+        let files = vec![
+            json!({ "uuid": "x", "plainName": "x", "type": "txt" }),
+            json!({ "uuid": "foo", "plainName": "foo", "type": "" }),
+            json!({ "uuid": "dot", "plainName": ".bashrc", "type": "" }),
+        ];
+        let hit = |comp: &str| find_file(&files, comp).map(|f| str_field(f, "uuid"));
+        assert_eq!(hit("x.txt").as_deref(), Some("x"));
+        assert_eq!(hit("foo").as_deref(), Some("foo"));
+        // What an upload of a local `foo.` / `foo. ` creates.
+        assert_eq!(hit("foo.").as_deref(), Some("foo"));
+        assert_eq!(hit("foo. ").as_deref(), Some("foo"));
+        assert_eq!(hit(".bashrc").as_deref(), Some("dot"));
+        // A local `x.txt.` would upload as plain `x.txt` with no type — a
+        // different file from `x` + `txt`.
+        for miss in ["x.txt ", "x.txt.", "x.TXT", "X.txt", "x", "foo ", "foo.."] {
+            assert_eq!(hit(miss), None, "{miss:?}");
+        }
+        // An exact `foo.` (made by another client) wins over the mapping.
+        let mut with_exact = files.clone();
+        with_exact.push(json!({ "uuid": "foo-dot", "plainName": "foo.", "type": "" }));
+        assert_eq!(
+            find_file(&with_exact, "foo.").map(|f| str_field(f, "uuid")).as_deref(),
+            Some("foo-dot")
+        );
+    }
+
     #[test]
     fn meta_path_normalizes_what_components_tolerates() {
         // Leading, trailing and doubled slashes are all fine on input; the
@@ -879,5 +1084,40 @@ mod tests {
         // `components`, which only splits on `/` — so a backslash is left as an
         // ordinary, legal character in an opaque Drive name.
         assert!(validate_name("weird\\name").is_ok());
+        assert!(validate_name(".hidden").is_ok());
+        assert!(validate_name("...").is_ok());
+    }
+
+    #[test]
+    fn validate_name_rejects_names_no_filesystem_can_hold() {
+        for bad in ["", ".", "..", "a\0b"] {
+            assert!(validate_name(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn local_component_rejects_traversal_and_separators() {
+        for bad in ["", ".", "..", "a/b", "/abs/path", "/", "a\\b", "..\\..\\x", "nul\0byte"] {
+            assert!(local_component(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn local_component_accepts_ordinary_names() {
+        for ok in ["report.pdf", ".hidden", "a b (1).txt", "...x", "ünïcode"] {
+            assert_eq!(local_component(ok).unwrap(), ok);
+        }
+    }
+
+    #[test]
+    fn join_local_stays_inside_the_root() {
+        let root = Path::new("/tmp/dl");
+        assert_eq!(join_local(root, "").unwrap(), PathBuf::from("/tmp/dl"));
+        assert_eq!(join_local(root, "a/b.txt").unwrap(), PathBuf::from("/tmp/dl/a/b.txt"));
+        // A relative root works the same way — the check is purely lexical.
+        assert_eq!(join_local(Path::new("."), "x").unwrap(), PathBuf::from("./x"));
+        for bad in ["..", "../x", "a/../../x", "a//b", "/etc/passwd", "a/", "a\\..\\..\\x"] {
+            assert!(join_local(root, bad).is_err(), "{bad:?} should be rejected");
+        }
     }
 }

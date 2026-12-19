@@ -196,15 +196,36 @@ pub async fn list(
     Ok(())
 }
 
+/// Whether `uuid` is currently in the favorites. Neither metadata endpoint
+/// carries `isFavorite`, so this pages through the favorites listing of that
+/// kind until the item turns up or the listing runs out.
+async fn is_favorited(api: &DriveApi, token: &str, item_type: &str, uuid: &str) -> Result<bool> {
+    const PAGE: u32 = DEFAULT_LIMIT;
+    let mut offset = 0;
+    loop {
+        let page = api.get_favorites(token, item_type, PAGE, offset, Some("uuid"), Some("ASC")).await?;
+        if page.iter().any(|v| v.get("uuid").and_then(Value::as_str) == Some(uuid)) {
+            return Ok(true);
+        }
+        if page.len() < PAGE as usize {
+            return Ok(false);
+        }
+        offset += PAGE;
+    }
+}
+
 /// `favorites add` / `favorites remove`. `favorited` is the state we're asking
-/// for; the server's answer is what gets reported, so an item that was already
-/// in (or already out of) the favorites is described as such rather than as a
-/// change that just happened.
+/// for. The mark/unmark endpoints are idempotent and only report the state they
+/// leave the item in, so the prior state is looked up first: an item that was
+/// already in (or already out of) the favorites is described as such rather than
+/// as a change that just happened. An API error on either call is an error exit.
 pub async fn set(item: &str, item_type: Option<&str>, favorited: bool) -> Result<()> {
     let creds = auth::get_auth_details().await?;
     let api = DriveApi::for_credentials(&creds);
     let token = &creds.token;
     let target = paths::resolve_item(&api, token, creds.root_folder(), item, item_type).await?;
+
+    let before = is_favorited(&api, token, &target.item_type, &target.uuid).await?;
 
     let now = if favorited {
         api.mark_favorite(token, &target.item_type, &target.uuid).await?
@@ -212,32 +233,40 @@ pub async fn set(item: &str, item_type: Option<&str>, favorited: bool) -> Result
         api.unmark_favorite(token, &target.item_type, &target.uuid).await?
     };
 
-    let message = result_message(&target.label, favorited, now);
+    let message = result_message(&target.label, favorited, before, now);
+    // The server declined: an error exit, not a success line.
+    if now != favorited {
+        return Err(anyhow::anyhow!("{message}"));
+    }
     output::emit(
-        &format!("{} {message}", if now == favorited { "✓" } else { "!" }),
+        &format!("✓ {message}"),
         json!({
             "success": true,
             "item": { "uuid": target.uuid, "type": target.item_type },
             // The state the server reports *after* the call — not an echo of
             // what was asked for.
             "favorited": now,
+            // Whether this call changed anything.
+            "changed": before != now,
             "message": message,
         }),
     );
     Ok(())
 }
 
-/// What to say about a mark/unmark, given what was asked for (`wanted`) and the
-/// state the endpoint reported afterwards (`now`).
-fn result_message(label: &str, wanted: bool, now: bool) -> String {
-    match (wanted, now) {
-        (true, true) => format!("Added {label} to favorites."),
-        (false, false) => format!("Removed {label} from favorites."),
-        // The endpoints are idempotent and always answer with the state they
-        // left the item in, so a disagreement means the server declined —
-        // never paper over it with a success line.
-        (true, false) => format!("{label} is still not favorited — the server reported no change."),
-        (false, true) => format!("{label} is still favorited — the server reported no change."),
+/// What to say about a mark/unmark, given what was asked for (`wanted`), the
+/// item's state beforehand (`before`), and the state the endpoint
+/// reported afterwards (`now`).
+fn result_message(label: &str, wanted: bool, before: bool, now: bool) -> String {
+    match (wanted, before, now) {
+        (true, true, true) => format!("{label} is already a favorite."),
+        (false, false, false) => format!("{label} was not a favorite."),
+        (true, _, true) => format!("Added {label} to favorites."),
+        (false, _, false) => format!("Removed {label} from favorites."),
+        // A disagreement with the request means the server declined — never
+        // paper over it with a success line.
+        (true, _, false) => format!("{label} is still not favorited — the server reported no change."),
+        (false, _, true) => format!("{label} is still favorited — the server reported no change."),
     }
 }
 
@@ -297,9 +326,11 @@ mod tests {
 
     #[test]
     fn the_message_follows_the_server_not_the_request() {
-        assert_eq!(result_message("/a", true, true), "Added /a to favorites.");
-        assert_eq!(result_message("/a", false, false), "Removed /a from favorites.");
-        assert!(result_message("/a", true, false).contains("no change"));
-        assert!(result_message("/a", false, true).contains("no change"));
+        assert_eq!(result_message("/a", true, false, true), "Added /a to favorites.");
+        assert_eq!(result_message("/a", false, true, false), "Removed /a from favorites.");
+        assert_eq!(result_message("/a", true, true, true), "/a is already a favorite.");
+        assert_eq!(result_message("/a", false, false, false), "/a was not a favorite.");
+        assert!(result_message("/a", true, false, false).contains("no change"));
+        assert!(result_message("/a", false, true, true).contains("no change"));
     }
 }

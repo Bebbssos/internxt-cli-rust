@@ -12,6 +12,7 @@ mod net_client;
 #[cfg(feature = "nfs")]
 mod nfs;
 mod output;
+mod part_file;
 mod paths;
 mod recents;
 mod retry;
@@ -41,7 +42,6 @@ mod workspaces;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
-use std::io::Write;
 
 #[derive(Parser)]
 #[command(name = "ixr", version, about = "Internxt CLI (Rust port)")]
@@ -86,7 +86,9 @@ enum Commands {
     ///
     /// Alias for `login-sso` when built with the `sso` feature (default, matching
     /// the official CLI's SSO-only `login`), otherwise an alias for `login-legacy`.
-    /// Use `login-sso` or `login-legacy` directly to force a specific flow.
+    /// Giving any of --email/--password/--twofactor/--twofactortoken always
+    /// uses the `login-legacy` (password) flow. Use `login-sso` or
+    /// `login-legacy` directly to force a specific flow.
     Login {
         /// SSO: address the browser uses to reach this machine (default 127.0.0.1).
         #[arg(long, env = "IXR_LOGIN_SERVER_HOST")]
@@ -170,7 +172,17 @@ enum Commands {
         all: bool,
     },
     /// Display the current user logged into the Internxt CLI.
-    Whoami,
+    ///
+    /// `--json` reports the account's non-secret fields (email, bucket, root
+    /// folder, active workspace). The session token, mnemonic, private keys and
+    /// network password are left out unless `--show-secrets` is given.
+    Whoami {
+        /// Include the stored secrets (session token, decrypted mnemonic, private
+        /// keys, network credentials) in the `--json` output. Anyone who sees them
+        /// has full access to the account and its files.
+        #[arg(long, default_value_t = false)]
+        show_secrets: bool,
+    },
     /// Manage logged-in accounts (see `accounts list` / `accounts switch`).
     ///
     /// New — no official equivalent (the official CLI supports one account at a
@@ -233,17 +245,18 @@ enum Commands {
     },
     /// Print a folder's whole subtree as an indented tree.
     ///
-    /// The entire subtree arrives in a single request, unlike `list`, which
-    /// pages through one folder at a time. New — no official equivalent.
+    /// Walks the subtree folder by folder (two listings per folder, several
+    /// folders at a time), so large subtrees take a while; `--depth` limits
+    /// the walk. New — no official equivalent.
     Tree {
         /// The folder to print: a Drive path (e.g. `/Documents/Reports`) or a
         /// folder id (uuid). Defaults to the root folder. A uuid-shaped value
         /// is taken as an id — write a leading `/` to force a path.
         #[arg(value_name = "FOLDER")]
         folder: Option<String>,
-        /// Only print this many levels below the starting folder. Purely a
-        /// display filter: the whole subtree is fetched either way, so this
-        /// saves output, not requests.
+        /// Only walk and print this many levels below the starting folder.
+        /// Folders at the cut show how many items they hold; nothing below
+        /// them is fetched, so the totals cover the levels shown.
         #[arg(short, long, value_name = "N")]
         depth: Option<u32>,
         /// Print folders only, leaving files out of the tree (they still
@@ -254,8 +267,9 @@ enum Commands {
         #[arg(short, long, default_value_t = false)]
         extended: bool,
         /// Also query the folder-stats endpoint (one extra request) and print
-        /// its file count and total size next to the tree's own, flagging any
-        /// disagreement. The stats endpoint estimates for large folders.
+        /// its file count and total size for the whole subtree next to the
+        /// tree's own, flagging any disagreement when no `--depth` cut applies.
+        /// The stats endpoint estimates for large folders.
         #[arg(long, default_value_t = false)]
         stats: bool,
     },
@@ -521,7 +535,8 @@ enum Commands {
         #[arg(long, default_value = "internxt")]
         sftp_username: String,
         /// SFTP: password required from clients. Omit to accept any password
-        /// (the username is still required). A password is recommended.
+        /// (the username is still required) — only allowed when --sftp-host is
+        /// a loopback address; any other bind refuses to start without one.
         #[cfg(feature = "sftp")]
         #[arg(long)]
         sftp_password: Option<String>,
@@ -1729,14 +1744,6 @@ enum VersionsCmd {
     },
 }
 
-fn prompt(msg: &str) -> Result<String> {
-    print!("{msg}");
-    std::io::stdout().flush()?;
-    let mut s = String::new();
-    std::io::stdin().read_line(&mut s)?;
-    Ok(s.trim().to_string())
-}
-
 /// Fold a positional `[TARGET]` — a Drive path or a uuid — into the
 /// `(--id, --path)` pair every resolver takes.
 ///
@@ -1764,7 +1771,7 @@ fn required_or_prompt(value: Option<String>, flag: &str, prompt_msg: &str) -> Re
         None if output::is_non_interactive() => {
             Err(anyhow::anyhow!("No value provided for required flag: {flag}"))
         }
-        None => prompt(prompt_msg),
+        None => output::prompt_line(prompt_msg, flag),
     }
 }
 
@@ -1808,7 +1815,7 @@ async fn run_legacy_login(
         None if output::is_non_interactive() => {
             return Err(anyhow::anyhow!("No value provided for required flag: email"))
         }
-        None => prompt("What is your email? ")?,
+        None => output::prompt_line("What is your email? ", "email")?,
     };
     let password = match password {
         Some(p) => p,
@@ -1817,7 +1824,7 @@ async fn run_legacy_login(
                 "No value provided for required flag: password"
             ))
         }
-        None => rpassword::prompt_password("What is your password? ")?,
+        None => output::prompt_password("What is your password? ", "password")?,
     };
     let creds = auth::login(
         &email,
@@ -2138,9 +2145,13 @@ async fn run(cli: Cli) -> Result<()> {
             add,
             replace,
         } => {
+            // Any legacy-only flag picks the password flow; otherwise SSO. The
+            // SSO-only --host/--port (also settable via env) don't apply then.
             #[cfg(feature = "sso")]
-            {
-                let _ = (email, password, twofactor, twofactortoken);
+            if email.is_some() || password.is_some() || twofactor.is_some() || twofactortoken.is_some() {
+                let _ = (host, port);
+                run_legacy_login(email, password, twofactor, twofactortoken, add, replace).await?;
+            } else {
                 run_sso_login(host, port, add, replace).await?;
             }
             #[cfg(not(feature = "sso"))]
@@ -2175,7 +2186,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::DownloadFile(args) => do_download_file(args).await?,
         Commands::DownloadFolder(args) => do_download_folder(args).await?,
         Commands::Logout { all } => drive_ops::logout(all).await?,
-        Commands::Whoami => drive_ops::whoami().await?,
+        Commands::Whoami { show_secrets } => drive_ops::whoami(show_secrets).await?,
         Commands::Accounts(cmd) => match cmd {
             AccountsCmd::List => accounts::list().await?,
             AccountsCmd::Switch { email } => accounts::switch(email).await?,

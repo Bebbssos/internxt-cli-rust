@@ -241,7 +241,7 @@ both always work. Parent rows (in **bold**) just print help for their group.
 | [`usage`](#usage) | Plan, used space, upload limit. | `account`, `account-info` | New — no official equivalent. |
 | [`list`](#list) | List a folder's contents. | — | |
 | [`recents`](#recents) | Most recently modified files, account-wide, with the folder each lives in. | `recent` | New — no official equivalent (drive-web has a "Recents" view). |
-| [`tree`](#tree) | Print a folder's whole subtree, indented. | — | New — no official equivalent. One request for the whole subtree. |
+| [`tree`](#tree) | Print a folder's whole subtree, indented. | — | New — no official equivalent. Walks the subtree folder by folder. |
 | [`du`](#du) | A folder's recursive size and file count. | — | New — no official equivalent. Counted server-side, one request. |
 | [`search`](#search) | Fuzzy name search across the whole Drive, with type/size/date filters. | `find` | New — no official equivalent (drive-web's search box). |
 | **[`create`](#create-folder)** | Create a folder | | |
@@ -333,8 +333,9 @@ directly to force a specific flow.
 
 Flags: `--host <HOST>`, `--port <PORT>` (SSO callback server address/port,
 default 127.0.0.1 / a random free port); `-e/--email`, `-p/--password`,
-`-w/--twofactor`, `-t/--twofactortoken` (legacy flow). The set that applies to
-the active flow is used; the others are accepted but ignored. Plus
+`-w/--twofactor`, `-t/--twofactortoken` (legacy flow). Giving any of the
+legacy flags runs the legacy (password) flow even in an `sso` build, and
+`--host`/`--port` are then unused. Plus
 `--add`/`--replace` (see [Multiple accounts](#multiple-accounts)).
 
 ```sh
@@ -372,6 +373,14 @@ Errors if built without the `sso` feature.
 
 Flags: `--host <HOST>`, `--port <PORT>`, `--add`/`--replace` (see
 [Multiple accounts](#multiple-accounts)).
+
+The callback server listens on loopback only, unless `--host` names another
+interface (an IP binds that address, `0.0.0.0` or a hostname binds every
+interface — for cross-device logins). It only accepts `GET /callback` with the
+redirect URI's `Host` and a complete login payload; anything else is rejected
+and the login keeps waiting. It gives up after 300 s (`IXR_LOGIN_TIMEOUT`,
+seconds, `0` = never); Ctrl-C cancels. Under `--json` the login URL is
+printed to stderr as `{"loginUrl": "..."}`.
 
 JSON output: same shape as [`login`](#login).
 
@@ -636,7 +645,7 @@ guessed. Those are marked `(estimate)` in the human output and reported as
 `sizeExact` / `filesExact` in `--json` — the account root of a large account
 typically comes back estimated. Numbers without the marker are exact.
 [`tree --stats`](#tree) prints the same endpoint's answer next to a
-tree-derived count, which is a way to see how far off an estimate is.
+count from walking the tree, which is a way to see how far off an estimate is.
 
 JSON output:
 
@@ -667,9 +676,11 @@ JSON output:
 
 ### `tree`
 
-Prints a folder's whole subtree as an indented tree. Unlike [`list`](#list),
-which pages through one folder at a time, the entire subtree — nested folders
-and their files, however deep — arrives in a **single request**.
+Prints a folder's whole subtree as an indented tree — nested folders and their
+files, however deep. It walks the subtree folder by folder (two paginated
+listings per folder, several folders at a time), so a large subtree takes a
+while; `--depth` limits the walk. (It used to come from a single
+`/folders/{uuid}/tree` request; the server has retired that endpoint.)
 
 Argument: `[FOLDER]` — a Drive path (`/Documents/Reports`) or a folder id
 (uuid); defaults to the root folder. A uuid-shaped value is taken as an id, so
@@ -678,16 +689,15 @@ and `//backups/<device>` [path escapes](#path-syntax) work here too; the bare
 `//` and `//backups` groupings don't — they aren't folders, so they have no
 subtree of their own.
 
-Flags: `-d/--depth <N>` (print only N levels below the starting folder),
+Flags: `-d/--depth <N>` (walk and print only N levels below the starting folder),
 `--folders-only` (leave files out of the tree; they still count towards the
 totals), `-e/--extended` (append each file's size), `--stats` (see below).
 
-`--depth` is purely a display filter: the whole subtree is fetched either way,
-so it saves output, not requests. A folder whose contents are cut off shows
-what's hidden in brackets.
+`--depth` stops the walk: nothing below the cut is fetched. A folder at the cut
+is listed once more so it can show what it holds in brackets.
 
 ```sh
-ixr tree                                     # the whole account root — but see "Large subtrees"
+ixr tree                                     # the whole account root — one walk of everything
 ixr tree /Documents/Reports
 ixr tree /Documents --depth 2 --folders-only
 ixr tree <folder-uuid> --stats --json
@@ -705,21 +715,19 @@ ixr tree <folder-uuid> --stats --json
 2 folders, 4 files, 5.1 MB
 ```
 
-The totals always cover the whole subtree, whatever `--depth` and
-`--folders-only` leave on screen. They're computed from the tree that was
-already fetched, so they're exact and cost nothing extra. `--stats` adds one
-request to the folder-stats endpoint and prints its file count and total size
-too; that endpoint estimates for large folders (marked `(estimate)`), and when
-the two sources disagree the difference is printed rather than hidden.
-
-**Large subtrees:** the server builds the whole response eagerly and gives up
-on very big ones — an upstream error or a timeout, not a short answer. The
-root folder of a large account is a realistic example. When that happens,
-start from a subfolder, or use `list` to walk a level at a time.
+The totals cover everything that was walked, whatever `--folders-only` leaves
+on screen — the whole subtree unless `--depth` cut it short, in which case only
+the levels shown (and a note says so). They're computed from the walk, so
+they're exact and cost nothing extra. `--stats` adds one request to the
+folder-stats endpoint and prints its file count and total size for the whole
+subtree too; that endpoint estimates for large folders (marked `(estimate)`),
+and when it disagrees with a complete walk the difference is printed rather
+than hidden.
 
 JSON output: `{ "success": true, "root": "<folder>", "tree": { "uuid", "name",
 "type": "folder", "folders": [...], "files": [{ "uuid", "name", "plainName",
-"type", "size" }] }, "totals": { "folders", "files", "size" } }`, plus
+"type", "size" }] }, "totals": { "folders", "files", "size" }, "truncated" }`
+(`truncated`: a `--depth` cut hid something, so the totals are partial), plus
 `"stats"` with `--stats`. `--depth` and `--folders-only` filter the JSON the
 same way they filter the text, and a folder cut off by `--depth` carries
 `"truncated": true` in place of its children.
@@ -940,8 +948,7 @@ Flags: `-i/--id <FOLDER_ID>`, `-p/--path <PATH>` (alternative to `--id`),
 `-d/--directory <DIR>` (default: current dir — a subfolder named after the
 Drive folder is created inside it), `-o/--overwrite` (merge into an
 already-existing, non-empty destination folder). It enumerates the remote
-folder the way [`sync`](#sync-up--sync-down) does, `IXR_FOLDER_TREE=0`
-included.
+folder the way [`sync`](#sync-up--sync-down) does.
 
 ```sh
 ixr download-folder -i <folder-uuid> -d ./out
@@ -1287,17 +1294,11 @@ exits non-zero — check the `actions` list (or the non-JSON status lines) for
 which paths failed and why.
 
 **How the remote side is enumerated.** Before transferring anything, both
-directions build an inventory of the remote folder. When the server can answer
-one, that inventory — every folder *and* every file — comes from a **single
-subtree request** (the same endpoint [`tree`](#tree) uses), no matter how deep
-or wide the folder is. Large subtrees are built server-side and time out there,
-so the size is checked first and anything too big — plus any failure — falls
-back to listing every folder one by one, sequentially: two requests per folder.
-Either way the resulting inventory is identical, including trashed items, which
-both paths leave out. Set `IXR_FOLDER_TREE=0` (also `false`/`no`/`off`) to force
-the folder-by-folder listing everywhere it's used: `sync up`, `sync down`,
-[`download folder`](#download-folder) and
-[`compare folder`](#compare-file--compare-folder).
+directions build an inventory of the remote folder by listing every folder one
+by one, sequentially: two requests per folder (trashed items are left out). The
+same inventory backs [`download folder`](#download-folder) and
+[`compare folder`](#compare-file--compare-folder). (A single-request subtree
+endpoint used to be tried first; the server has retired it.)
 
 JSON output:
 
@@ -1326,7 +1327,7 @@ no need to read either side. If sizes match, both sides are streamed
 at the first difference and reporting its byte offset.
 
 `compare folder` recursively enumerates both trees (the remote side exactly as
-[`sync`](#sync-up--sync-down) does, `IXR_FOLDER_TREE=0` included) and
+[`sync`](#sync-up--sync-down) does) and
 diffs file-by-file — missing files/folders on either side count as
 differences too. By default it **stops at the first difference found**
 (file or folder, either side); pass `--list` to keep going and report every
@@ -1728,7 +1729,9 @@ Protocol-specific flags are prefixed:
   (default `12049` — port 2049 needs root/admin).
 - **SFTP** (`--sftp-*`): `--sftp-host` (default `127.0.0.1`), `--sftp-port`
   (default `2022` — port 22 needs root/admin), `--sftp-username` (default
-  `internxt`), `--sftp-password` (omit to accept any password), `--sftp-host-key
+  `internxt`), `--sftp-password` (omit to accept any password — allowed only on
+  a loopback `--sftp-host`, with a startup warning; a LAN bind such as `0.0.0.0`
+  refuses to start without it), `--sftp-host-key
   <PATH>` (persistent host key; omit and one is generated once under
   `~/.ixr/sftp_host_key`).
 
@@ -2112,11 +2115,8 @@ variables of the same name (`DRIVE_NEW_API_URL`, `NETWORK_URL`,
 `PAYMENTS_API_URL`, etc). This includes `VPN_API_URL`, `VPN_PROXY_HOST` and
 `VPN_PROXY_PORT` (needs the `vpn` feature) — see [`vpn proxy`](#vpn-proxy).
 
-Two `IXR_*` switches turn off behaviour that is otherwise automatic:
-`IXR_THUMBNAILS=0` disables thumbnail generation on every upload path (see
-[`thumbnail`](#thumbnail)), and `IXR_FOLDER_TREE=0` forces the
-folder-by-folder listing when a command enumerates a remote subtree (see
-[`sync up` / `sync down`](#sync-up--sync-down)). Both also accept
+`IXR_THUMBNAILS=0` turns off thumbnail generation, otherwise automatic, on
+every upload path (see [`thumbnail`](#thumbnail)); it also accepts
 `false`/`no`/`off`.
 
 Credentials are stored AES-encrypted at `~/.ixr/credentials` — its own
