@@ -19,6 +19,28 @@ fn fallback_root(uuid: Option<&str>, root: &str) -> String {
     }
 }
 
+/// `true` when `uuid` names a root that must never be moved, renamed, trashed
+/// or deleted: the account's root (`roots`), or a
+/// `//`/`//backups` virtual sentinel. Compared trimmed and case-insensitively,
+/// since a `--id` is passed through verbatim.
+fn is_protected_root(uuid: &str, roots: &[&str]) -> bool {
+    let uuid = uuid.trim();
+    paths::decode_virtual_root(uuid).is_some()
+        || uuid == paths::VIRTUAL_BACKUPS_UUID
+        || roots.iter().any(|r| !r.is_empty() && r.eq_ignore_ascii_case(uuid))
+}
+
+/// Refuse `action` (e.g. "trash") on `folder_id` when it is a root (see
+/// [`is_protected_root`]). Called after resolution, before any mutating
+/// request, so a `/`, `//drive`, an empty path component or the root's own
+/// uuid can't take the whole drive with it.
+fn refuse_root(creds: &internxt_core::models::Credentials, folder_id: &str, action: &str) -> Result<()> {
+    if is_protected_root(folder_id, &[creds.root_folder()]) {
+        return Err(anyhow!("Refusing to {action} the root folder"));
+    }
+    Ok(())
+}
+
 /// Node FormatUtils.humanFileSize parity.
 pub(crate) fn human_file_size(size: f64) -> String {
     const UNITS: [&str; 9] = ["B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
@@ -125,7 +147,25 @@ pub async fn logout(all: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn whoami() -> Result<()> {
+/// The `login` object `whoami --json` prints by default: an allowlist of the
+/// stored account's non-secret fields, so a secret added to the credentials
+/// later can't leak through here. Same key names as the full record.
+fn public_login(creds: &internxt_core::models::Credentials) -> serde_json::Value {
+    let u = &creds.user;
+    json!({
+        "user": {
+            "email": u.email,
+            "bucket": u.bucket,
+            "bridge_user": u.bridge_user,
+            "root_folder_id": u.root_folder_id,
+        },
+    })
+}
+
+/// `whoami`. `show_secrets` puts the full stored credentials (token, mnemonic,
+/// network password) in the `--json` output, as earlier versions always
+/// did; without it only [`public_login`] is printed.
+pub async fn whoami(show_secrets: bool) -> Result<()> {
     let creds = match auth::read_credentials() {
         Ok(c) => c,
         // Not logged in is a real failure here (whoami has nothing to report):
@@ -139,26 +179,48 @@ pub async fn whoami() -> Result<()> {
     .await
     {
         Ok((creds, changed)) => {
-            if changed {
-                let _ = auth::save_account_credentials_only(&creds);
+            if changed && !auth::no_persist() {
+                let _ = auth::save_refreshed_credentials(&creds);
             }
             let message = format!("You are logged in as: {}.", creds.user.email);
             output::emit(
                 &format!("✓ {message}"),
-                json!({ "success": true, "message": message, "login": creds }),
+                json!({
+                    "success": true,
+                    "message": message,
+                    "login": if show_secrets { json!(creds) } else { public_login(&creds) },
+                }),
             );
             Ok(())
         }
-        Err(_) => {
+        Err(e) if is_dead_session(&e) => {
             // Session is expired or otherwise invalid: clear it, matching upstream's
             // whoami behaviour of logging the user out on a dead session, then
             // report failure (non-zero exit) via the same generic error path.
+            if auth::no_persist() {
+                return Err(anyhow!("Your session has expired. Please log in again."));
+            }
             let _ = auth::remove_account(&email);
             Err(anyhow!(
                 "Your session has expired. You have been logged out. Please log in again."
             ))
         }
+        // Anything else (a network error, ...) says nothing about the account's own session: report
+        // it and keep the account.
+        Err(e) => Err(anyhow!("Could not verify the session for {email}: {e:#}")),
     }
+}
+
+/// Whether a `refresh_credentials` error means the account's own session is
+/// dead (so `whoami` should log it out), as opposed to a transient failure. Core reports the two local verdicts as plain
+/// messages (stored token unparsable / mnemonic invalid, token expired); a
+/// Drive 401 anywhere in the chain counts too.
+fn is_dead_session(e: &anyhow::Error) -> bool {
+    internxt_core::api::api_status(e) == Some(401)
+        || matches!(
+            e.to_string().as_str(),
+            "Your session has expired." | "Stored credentials are invalid."
+        )
 }
 
 /// upstream `UsageService.INFINITE_LIMIT` — space limits at/above this mean "unlimited".
@@ -470,6 +532,7 @@ pub async fn create_folder(
     parent_id: Option<&str>,
     parent_path: Option<&str>,
 ) -> Result<()> {
+    paths::validate_name(name)?;
     let creds = auth::get_auth_details().await?;
     let api = DriveApi::for_credentials(&creds);
     let resolved = paths::resolve_opt(
@@ -534,6 +597,7 @@ pub async fn move_folder(
     let folder_id = paths::resolve_opt(&api, &creds.token, root, id, path, Expect::Folder)
         .await?
         .ok_or_else(|| anyhow!("Provide the folder id (--id) or path (--path)"))?;
+    refuse_root(&creds, &folder_id, "move")?;
     let dest = paths::resolve_destination_opt(&api, &creds.token, root, destination, dest_path, Expect::Folder)
         .await?;
     let dest = fallback_root(dest.as_deref(), root);
@@ -552,16 +616,10 @@ pub async fn rename_file(id: Option<&str>, path: Option<&str>, new_name: &str) -
         .await?
         .ok_or_else(|| anyhow!("Provide the file id (--id) or path (--path)"))?;
     paths::validate_name(new_name)?;
-    // Split into name + extension like node's path.parse.
-    let p = std::path::Path::new(new_name);
-    let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or(new_name);
-    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-    api.rename_file(&creds.token, &file_id, name, ext).await?;
-    let shown = if ext.is_empty() {
-        name.to_string()
-    } else {
-        format!("{name}.{ext}")
-    };
+    // Split into name + extension the way every upload does.
+    let (name, ext) = paths::split_file_name(new_name);
+    api.rename_file(&creds.token, &file_id, &name, &ext).await?;
+    let shown = paths::join_file_name(&name, &ext);
     output::emit(
         &format!("✓ File renamed successfully with: {shown}"),
         json!({ "success": true, "file": { "uuid": file_id, "plainName": name, "type": ext } }),
@@ -570,12 +628,14 @@ pub async fn rename_file(id: Option<&str>, path: Option<&str>, new_name: &str) -
 }
 
 pub async fn rename_folder(id: Option<&str>, path: Option<&str>, new_name: &str) -> Result<()> {
+    paths::validate_name(new_name)?;
     let creds = auth::get_auth_details().await?;
     let api = DriveApi::for_credentials(&creds);
     let folder_id =
         paths::resolve_opt(&api, &creds.token, creds.root_folder(), id, path, Expect::Folder)
             .await?
             .ok_or_else(|| anyhow!("Provide the folder id (--id) or path (--path)"))?;
+    refuse_root(&creds, &folder_id, "rename")?;
     api.rename_folder(&creds.token, &folder_id, new_name).await?;
     output::emit(
         &format!("✓ Folder renamed successfully with: {new_name}"),
@@ -608,6 +668,7 @@ pub async fn trash_folder(id: Option<&str>, path: Option<&str>) -> Result<()> {
         paths::resolve_opt(&api, &creds.token, creds.root_folder(), id, path, Expect::Folder)
             .await?
             .ok_or_else(|| anyhow!("Provide the folder id (--id) or path (--path)"))?;
+    refuse_root(&creds, &folder_id, "trash")?;
     api.trash_items(&creds.token, json!([{ "uuid": folder_id, "type": "folder" }]))
         .await?;
     output::emit(
@@ -756,6 +817,7 @@ pub async fn delete_permanently_file(file_id: &str) -> Result<()> {
 pub async fn delete_permanently_folder(folder_id: &str) -> Result<()> {
     let creds = auth::get_auth_details().await?;
     let api = DriveApi::for_credentials(&creds);
+    refuse_root(&creds, folder_id, "permanently delete")?;
     api.get_folder_meta(&creds.token, folder_id)
         .await
         .map_err(|_| anyhow!("Folder not found"))?;
@@ -792,12 +854,28 @@ mod exit_code_tests {
         tmp_home
     }
 
+    #[test]
+    fn whoami_public_login_carries_no_secrets() {
+        let creds: internxt_core::models::Credentials = serde_json::from_value(json!({
+            "token": "SECRET-token",
+            "user": {
+                "email": "a@b.c", "mnemonic": "SECRET-mnemonic", "bucket": "bkt",
+                "bridge_user": "bu", "user_id": "SECRET-netpass", "root_folder_id": "root",
+            },
+        }))
+        .unwrap();
+        let out = public_login(&creds);
+        assert!(!out.to_string().contains("SECRET"), "{out}");
+        assert_eq!(out["user"]["email"], "a@b.c");
+        assert_eq!(out["user"]["root_folder_id"], "root");
+    }
+
     #[tokio::test]
     async fn whoami_errs_when_not_logged_in() {
         let _guard = crate::auth::ENV_LOCK.lock().await;
         let tmp_home = sandbox_empty_home("whoami");
 
-        let err = whoami().await.expect_err("expected Err on empty credentials store");
+        let err = whoami(false).await.expect_err("expected Err on empty credentials store");
         assert_eq!(err.to_string(), "You are not logged in.");
 
         std::fs::remove_dir_all(&tmp_home).ok();
@@ -823,5 +901,57 @@ mod exit_code_tests {
         assert_eq!(err.to_string(), "No user is currently logged in.");
 
         std::fs::remove_dir_all(&tmp_home).ok();
+    }
+}
+
+#[cfg(test)]
+mod whoami_error_tests {
+    use super::is_dead_session;
+    use anyhow::anyhow;
+
+    #[test]
+    fn expired_or_invalid_session_is_dead() {
+        assert!(is_dead_session(&anyhow!("Your session has expired.")));
+        assert!(is_dead_session(&anyhow!("Stored credentials are invalid.")));
+    }
+
+    #[test]
+    fn network_failures_are_not() {
+        assert!(!is_dead_session(&anyhow!("error sending request for url (https://x/)")));
+    }
+
+    #[test]
+    fn drive_401_is_dead_but_other_statuses_are_not() {
+        let err = |status: u16| -> anyhow::Error {
+            internxt_core::ApiError::new("refresh", reqwest::StatusCode::from_u16(status).unwrap(), String::new()).into()
+        };
+        assert!(is_dead_session(&err(401)));
+        assert!(!is_dead_session(&err(503)));
+    }
+}
+
+#[cfg(test)]
+mod root_guard_tests {
+    use super::is_protected_root;
+    use crate::paths;
+
+    const ROOT: &str = "1f2e3d4c-0000-4000-8000-000000000001";
+
+    #[test]
+    fn roots_and_sentinels_are_protected() {
+        let roots = [ROOT];
+        assert!(is_protected_root(ROOT, &roots));
+        // A `--id` is passed through verbatim.
+        assert!(is_protected_root(&format!("  {}\n", ROOT.to_uppercase()), &roots));
+        assert!(is_protected_root(&paths::encode_virtual_root(ROOT), &roots));
+        assert!(is_protected_root(paths::VIRTUAL_BACKUPS_UUID, &roots));
+    }
+
+    #[test]
+    fn ordinary_folders_are_not() {
+        let roots = [ROOT, ""];
+        assert!(!is_protected_root("1f2e3d4c-0000-4000-8000-000000000003", &roots));
+        // An empty root (missing field) never matches anything.
+        assert!(!is_protected_root("", &[""]));
     }
 }

@@ -37,16 +37,23 @@ impl SharedCreds {
     }
 }
 
-/// Periodically refresh the session (and workspace) token so a long-lived
-/// backend doesn't outlive its credentials. Best-effort: on failure the last
-/// good snapshot is kept and a warning is logged.
+/// Periodically refresh the session token so a long-lived backend doesn't
+/// outlive its credentials. The account is pinned to what `shared` holds now
+/// (see [`crate::auth::PinnedIdentity`]), so switching/logging out in another
+/// shell never changes who a running server acts as. Best-effort: on failure (including the pinned
+/// account having been logged out) the last good snapshot is kept, and keeps
+/// serving until its token expires, and an error is logged every tick.
 pub fn spawn_refresh(shared: Arc<SharedCreds>) {
+    let pin = crate::auth::PinnedIdentity::of(&shared.get());
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(REFRESH_INTERVAL).await;
-            match crate::auth::get_auth_details().await {
+            match crate::auth::refresh_pinned(&pin, &shared.get()).await {
                 Ok(creds) => shared.set(creds),
-                Err(e) => eprintln!("[REFRESH] credential refresh failed: {e:#}"),
+                Err(e) => eprintln!(
+                    "[REFRESH] credential refresh for {} failed, keeping the current session: {e:#}",
+                    pin.email
+                ),
             }
         }
     });

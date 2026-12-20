@@ -1,7 +1,6 @@
 //! Unix half of the FUSE backend: mounts via the `fuser` crate (pure-rust on
 //! Linux/*BSD, libfuse2-linked via macFUSE on macOS — see `fuser`'s own
-//! build.rs). Mounts an Internxt Drive (or active workspace, or a chosen
-//! subfolder) as a local filesystem, so the Drive can be browsed and edited
+//! build.rs). Mounts an Internxt Drive (or a chosen subfolder) as a local filesystem, so the Drive can be browsed and edited
 //! with ordinary tools.
 //!
 //! Runs in the foreground like `serve webdav`: it mounts, then blocks until

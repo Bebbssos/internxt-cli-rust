@@ -129,7 +129,7 @@ pub async fn devices_delete(device: &str, force: bool) -> Result<()> {
 /// Resolve a device plus an optional subpath inside it (file or folder),
 /// treating the device's Drive folder as the root for that path (same walk
 /// used for ordinary Drive paths, just rooted at the device instead of the
-/// account/workspace root — hence `resolve_path_in_subtree` rather than
+/// account root — hence `resolve_path_in_subtree` rather than
 /// `resolve_path`, whose one-request `?path=` shortcut only ever resolves
 /// from the account root). `path: None` resolves to the device root itself.
 async fn resolve_device_subpath(

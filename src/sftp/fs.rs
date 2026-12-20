@@ -35,6 +35,7 @@ use internxt_core::api::DriveApi;
 use internxt_core::models::Credentials;
 use crate::serve::cache::FolderCache;
 use crate::serve::creds::SharedCreds;
+use crate::serve::read_stream::{ended_early, StreamFailure, DEAD_STREAM_RESTARTS};
 use crate::serve::recent_window::RecentWindow;
 use crate::serve::tree::{self, FileItem, FolderItem};
 
@@ -57,6 +58,16 @@ pub(crate) fn log(msg: &str) {
 fn to_status(e: anyhow::Error) -> StatusCode {
     crate::serve::log::warn(&format!("[sftp] error: {e:#}"));
     StatusCode::Failure
+}
+
+/// Credential comparison whose time depends only on the length of `a` (pass the
+/// client-supplied value there), not on the expected value or where they differ.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() != b.len()) as u8;
+    for (i, x) in a.iter().enumerate() {
+        diff |= x ^ b.get(i % b.len().max(1)).copied().unwrap_or(0);
+    }
+    std::hint::black_box(diff) == 0
 }
 
 /// RFC3339 → unix seconds (u32), clamped. Falls back to 0 on parse failure.
@@ -221,6 +232,9 @@ struct ReadStream {
     reader: DuplexStream,
     pos: u64,
     task: tokio::task::JoinHandle<()>,
+    /// Set by the producer if its download failed (the pipe then closes
+    /// short of the file's end).
+    failed: StreamFailure,
 }
 impl Drop for ReadStream {
     fn drop(&mut self) {
@@ -251,6 +265,8 @@ impl ReadState {
         let bucket = self.bucket.clone();
         let file_id = self.file_id.clone();
         let size = self.size;
+        let failed = StreamFailure::default();
+        let failed_tx = failed.clone();
         let task = tokio::spawn(async move {
             let range = if start == 0 {
                 None
@@ -263,13 +279,25 @@ impl ReadState {
             .await
             {
                 crate::serve::log::warn(&format!("[sftp] read stream error: {e:#}"));
+                let _ = failed_tx.set(format!("{e:#}"));
             }
             let _ = writer.shutdown().await;
         });
-        ReadStream { reader, pos: start, task }
+        ReadStream { reader, pos: start, task, failed }
     }
 
     async fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, StatusCode> {
+        self.read_at_with(offset, len, |start| self.start_stream(start)).await
+    }
+
+    /// [`Self::read_at`] with the stream starter injected, so tests can feed
+    /// it streams that die mid-file without touching the network.
+    async fn read_at_with(
+        &self,
+        offset: u64,
+        len: usize,
+        start_stream: impl Fn(u64) -> ReadStream,
+    ) -> Result<Vec<u8>, StatusCode> {
         if self.file_id.is_empty() || offset >= self.size {
             return Ok(Vec::new());
         }
@@ -281,55 +309,72 @@ impl ReadState {
         }
 
         let mut guard = self.stream.lock().await;
-        let restart = match &*guard {
-            Some(s) => offset < s.pos || offset - s.pos > MAX_FORWARD_SKIP,
-            None => true,
-        };
-        if restart {
-            *guard = Some(self.start_stream(offset));
-        }
-        let stream = guard.as_mut().unwrap();
-
-        // Forward gap: discard bytes already downloaded to reach `offset`,
-        // but still remember them — a re-read of this exact gap a moment
-        // later (common while parsing a container index) then hits the fast
-        // path above instead of forcing yet another restart.
-        if offset > stream.pos {
-            let mut to_skip = offset - stream.pos;
-            let mut scratch = [0u8; 64 * 1024];
-            while to_skip > 0 {
-                let want = (to_skip as usize).min(scratch.len());
-                let n = stream
-                    .reader
-                    .read(&mut scratch[..want])
-                    .await
-                    .map_err(|_| StatusCode::Failure)?;
-                if n == 0 {
-                    break;
-                }
-                self.recent.lock().await.push(&scratch[..n], stream.pos);
-                to_skip -= n as u64;
-                stream.pos += n as u64;
-            }
-        }
-
         let cap = (self.size - offset).min(len as u64) as usize;
         let mut buf = vec![0u8; cap];
         let mut filled = 0;
-        while filled < cap {
-            let n = stream
-                .reader
-                .read(&mut buf[filled..])
-                .await
-                .map_err(|_| StatusCode::Failure)?;
-            if n == 0 {
+        let mut restarts = 0;
+        loop {
+            // Next byte wanted: `offset`, or past what an earlier (dead)
+            // stream already delivered for this read. (Re)start when there is
+            // no stream, it is past `at`, or the forward gap is too big to
+            // cheaply skip over in-stream.
+            let at = offset + filled as u64;
+            let restart = match &*guard {
+                Some(s) => at < s.pos || at - s.pos > MAX_FORWARD_SKIP,
+                None => true,
+            };
+            if restart {
+                *guard = Some(start_stream(at));
+            }
+            let stream = guard.as_mut().unwrap();
+
+            // Forward gap: discard bytes already downloaded to reach `at`,
+            // but still remember them — a re-read of this exact gap a moment
+            // later (common while parsing a container index) then hits the
+            // fast path above instead of forcing yet another restart.
+            if at > stream.pos {
+                let mut to_skip = at - stream.pos;
+                let mut scratch = [0u8; 64 * 1024];
+                while to_skip > 0 {
+                    let want = (to_skip as usize).min(scratch.len());
+                    let n = stream.reader.read(&mut scratch[..want]).await.map_err(|_| StatusCode::Failure)?;
+                    if n == 0 {
+                        break;
+                    }
+                    self.recent.lock().await.push(&scratch[..n], stream.pos);
+                    to_skip -= n as u64;
+                    stream.pos += n as u64;
+                }
+            }
+
+            if stream.pos == at {
+                while filled < cap {
+                    let n = stream.reader.read(&mut buf[filled..]).await.map_err(|_| StatusCode::Failure)?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                    stream.pos += n as u64;
+                }
+            }
+            if filled == cap {
                 break;
             }
-            filled += n;
+
+            // The pipe closed short of `size`: the download died mid-file.
+            // Never pass that off as EOF (a short/empty read below `size`
+            // reads as a truncated file) — drop the dead stream, restart once
+            // from where it stopped, then fail the read.
+            let why = ended_early(stream.pos, self.size, &stream.failed);
+            *guard = None;
+            if restarts == DEAD_STREAM_RESTARTS {
+                crate::serve::log::warn(&format!("[sftp] {why}"));
+                return Err(StatusCode::Failure);
+            }
+            restarts += 1;
+            crate::serve::log::warn(&format!("[sftp] {why}; restarting"));
         }
-        buf.truncate(filled);
         self.recent.lock().await.push(&buf, offset);
-        stream.pos += filled as u64;
         Ok(buf)
     }
 }
@@ -357,6 +402,9 @@ struct WriteState {
     base_file_id: Option<String>,
     base_bucket: String,
     base_size: u64,
+    /// Opened with `SSH_FXF_APPEND`: every write lands at the current end of
+    /// file, whatever offset the client sent.
+    append: bool,
 }
 
 impl WriteState {
@@ -387,6 +435,28 @@ impl WriteState {
             }
         }
         *done = true;
+        Ok(())
+    }
+
+    /// Truncate or extend the spooled content to `new_size` (ftruncate /
+    /// setstat-with-size). Shrinking to 0 skips materializing the old content;
+    /// any other size keeps the existing bytes, so they're downloaded first.
+    async fn set_size(&self, new_size: u64) -> Result<(), StatusCode> {
+        if new_size == self.size.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.inner.upload_limit.check(new_size).map_err(to_status)?;
+        if new_size == 0 {
+            *self.materialized.lock().await = true;
+        } else {
+            self.ensure_materialized().await?;
+        }
+        {
+            let f = self.file.lock().await;
+            f.set_len(new_size).await.map_err(|_| StatusCode::Failure)?;
+        }
+        self.size.store(new_size, Ordering::SeqCst);
+        self.dirty.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -489,11 +559,42 @@ impl Drop for WriteState {
 // Open handles (per SFTP session)
 // ---------------------------------------------------------------------------
 
-/// A cached directory listing served across repeated READDIR calls; SFTP expects
-/// the full listing followed by an `Eof`.
+/// A directory listing snapshotted at OPENDIR and paged out across repeated
+/// READDIR calls (`pos` = next entry to send), followed by an `Eof`. Paging is
+/// required: clients cap an SFTP packet (OpenSSH at 256 KiB, the spec only
+/// guarantees 34000 bytes), so one reply holding a large directory is dropped.
 struct DirState {
     files: Vec<File>,
-    served: bool,
+    pos: usize,
+}
+
+/// Encoded-byte budget for one SSH_FXP_NAME reply's entries, well under the
+/// 34000-byte packet size every SFTP implementation must accept.
+const READDIR_BATCH_BYTES: usize = 16 * 1024;
+
+/// Upper bound on one entry's wire size in an SSH_FXP_NAME reply (protocol v3):
+/// two length-prefixed strings plus attrs (flags, size, uid/gid, permissions,
+/// atime/mtime — at most 32 bytes; v3 sends no user/group names).
+fn name_entry_wire_len(f: &File) -> usize {
+    4 + f.filename.len() + 4 + f.longname.len() + 32
+}
+
+/// End index of the READDIR batch starting at `start`: as many entries as fit
+/// in `budget` encoded bytes, but always at least one (an over-long single
+/// entry goes out alone rather than stalling the listing). `start` must be
+/// `< files.len()`.
+fn readdir_batch_end(files: &[File], start: usize, budget: usize) -> usize {
+    let mut end = start;
+    let mut used = 0;
+    while end < files.len() {
+        let len = name_entry_wire_len(&files[end]);
+        if end > start && used + len > budget {
+            break;
+        }
+        used += len;
+        end += 1;
+    }
+    end
 }
 
 enum Handle {
@@ -543,13 +644,17 @@ pub struct SshSession {
 impl SshHandler for SshSession {
     type Error = anyhow::Error;
 
+    /// Password is the only method this server accepts (`none`, publickey and
+    /// keyboard-interactive all reject; `serve` also advertises only
+    /// `password`). With no `--sftp-password` any password is taken — `serve`
+    /// only allows that on a loopback bind.
     async fn auth_password(&mut self, user: &str, password: &str) -> AnyResult<Auth> {
-        let user_ok = user == self.username;
+        let user_ok = ct_eq(user.as_bytes(), self.username.as_bytes());
         let pass_ok = match &self.password {
-            Some(pw) => password == pw,
+            Some(pw) => ct_eq(password.as_bytes(), pw.as_bytes()),
             None => true,
         };
-        if user_ok && pass_ok {
+        if user_ok & pass_ok {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::Reject {
@@ -712,7 +817,8 @@ impl SftpSession {
 
     /// Build a temp-file-backed write handle. `existing` = the Drive file being
     /// replaced (None for a brand-new file); `truncate` skips materializing the
-    /// old content (the handle starts empty).
+    /// old content (the handle starts empty). Otherwise the handle reports the
+    /// existing size and downloads the old content only once it's touched.
     async fn open_write(
         &self,
         creds: &Credentials,
@@ -720,7 +826,8 @@ impl SftpSession {
         name: &str,
         existing: Option<FileItem>,
         truncate: bool,
-    ) -> Result<Handle, StatusCode> {
+        append: bool,
+    ) -> Result<Arc<WriteState>, StatusCode> {
         let temp = temp_path(self.inner.spool_dir.as_deref());
         let file = tokio::fs::OpenOptions::new()
             .read(true)
@@ -750,7 +857,7 @@ impl SftpSession {
             materialized: tokio::sync::Mutex::new(brand_new || truncate),
             dirty: AtomicBool::new(brand_new || truncate),
             finalized: AtomicBool::new(false),
-            size: AtomicU64::new(0),
+            size: AtomicU64::new(if truncate { 0 } else { base_size }),
             parent_uuid: parent_uuid.to_string(),
             plain,
             ftype,
@@ -762,9 +869,18 @@ impl SftpSession {
             base_file_id,
             base_bucket,
             base_size,
+            append,
         };
-        Ok(Handle::Write(Arc::new(ws)))
+        Ok(Arc::new(ws))
     }
+}
+
+/// Whether a write open starts from empty content rather than the existing
+/// file's: only an explicit `SSH_FXF_TRUNC`, or a file that doesn't exist yet.
+/// A write-only open without TRUNC (append, resume, write at an offset) must
+/// keep the old bytes, exactly like a read+write one.
+fn open_truncates(exists: bool, pflags: OpenFlags) -> bool {
+    !exists || pflags.contains(OpenFlags::TRUNCATE)
 }
 
 impl russh_sftp::server::Handler for SftpSession {
@@ -823,21 +939,74 @@ impl russh_sftp::server::Handler for SftpSession {
     async fn setstat(
         &mut self,
         id: u32,
-        _path: String,
-        _attrs: FileAttributes,
+        path: String,
+        attrs: FileAttributes,
     ) -> Result<Status, StatusCode> {
-        // Drive has no arbitrary attribute setting; accept silently so tools that
-        // chmod/utimes after upload don't fail the transfer.
+        // Drive has no arbitrary attribute setting; perms/times are accepted
+        // silently so tools that chmod/utimes after upload don't fail the
+        // transfer. A size (truncate(2)) is real content though: rewrite the
+        // file through a one-shot write handle, same path as open+ftruncate+close.
+        let Some(new_size) = attrs.size else {
+            return Ok(ok_status(id));
+        };
+        log(&format!("[SETSTAT] {path} size={new_size}"));
+        let comps = norm_components(&path);
+        if comps.is_empty() {
+            return Err(StatusCode::PermissionDenied);
+        }
+        let (parent_comps, name) = comps.split_at(comps.len() - 1);
+        let name = name[0].clone();
+        let parent = self.inner.resolve_dir(parent_comps).await?;
+        let creds = self.inner.creds();
+        let api = DriveApi::for_credentials(&creds);
+        let Some(existing) = tree::find_file(&api, &creds.token, &parent.uuid, &name, &self.inner.cache)
+            .await
+            .map_err(to_status)?
+        else {
+            // A folder has no size to change; a missing path is an error.
+            return match tree::find_folder(&api, &creds.token, &parent.uuid, &name, &self.inner.cache)
+                .await
+                .map_err(to_status)?
+            {
+                Some(_) => Ok(ok_status(id)),
+                None => Err(StatusCode::NoSuchFile),
+            };
+        };
+        if existing.size == new_size {
+            return Ok(ok_status(id));
+        }
+        self.ro()?;
+        if tree::is_virtual(&parent.uuid) {
+            return Err(StatusCode::PermissionDenied);
+        }
+        let ws = self
+            .open_write(&creds, &parent.uuid, &name, Some(existing), new_size == 0, false)
+            .await?;
+        ws.set_size(new_size).await?;
+        ws.finalize().await?;
         Ok(ok_status(id))
     }
 
     async fn fsetstat(
         &mut self,
         id: u32,
-        _handle: String,
-        _attrs: FileAttributes,
+        handle: String,
+        attrs: FileAttributes,
     ) -> Result<Status, StatusCode> {
-        Ok(ok_status(id))
+        // Only a size (ftruncate) does anything; see `setstat`.
+        let Some(new_size) = attrs.size else {
+            return Ok(ok_status(id));
+        };
+        match self.handles.get(&handle) {
+            Some(Handle::Write(ws)) => {
+                ws.set_size(new_size).await?;
+                Ok(ok_status(id))
+            }
+            // ftruncate on a handle not opened for writing (POSIX: EBADF/EINVAL).
+            Some(Handle::Read { size, .. }) if *size != new_size => Err(StatusCode::PermissionDenied),
+            Some(_) => Ok(ok_status(id)),
+            None => Err(StatusCode::Failure),
+        }
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<SftpHandle, StatusCode> {
@@ -863,7 +1032,7 @@ impl russh_sftp::server::Handler for SftpSession {
         let handle = self.new_handle_id();
         self.handles.insert(
             handle.clone(),
-            Handle::Dir(DirState { files: list, served: false }),
+            Handle::Dir(DirState { files: list, pos: 0 }),
         );
         Ok(SftpHandle { id, handle })
     }
@@ -871,14 +1040,13 @@ impl russh_sftp::server::Handler for SftpSession {
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, StatusCode> {
         match self.handles.get_mut(&handle) {
             Some(Handle::Dir(dir)) => {
-                if dir.served {
+                if dir.pos >= dir.files.len() {
                     return Err(StatusCode::Eof);
                 }
-                dir.served = true;
-                Ok(Name {
-                    id,
-                    files: dir.files.clone(),
-                })
+                let end = readdir_batch_end(&dir.files, dir.pos, READDIR_BATCH_BYTES);
+                let files = dir.files[dir.pos..end].to_vec();
+                dir.pos = end;
+                Ok(Name { id, files })
             }
             _ => Err(StatusCode::Failure),
         }
@@ -920,14 +1088,15 @@ impl russh_sftp::server::Handler for SftpSession {
             if existing.is_none() && !pflags.contains(OpenFlags::CREATE) {
                 return Err(StatusCode::NoSuchFile);
             }
-            // A write open truncates unless it explicitly keeps content (READ set
-            // without TRUNCATE — e.g. an in-place editor). Default SFTP put uses
-            // WRITE|CREATE|TRUNC, so this is the common path.
-            let truncate = existing.is_none()
-                || pflags.contains(OpenFlags::TRUNCATE)
-                || !pflags.contains(OpenFlags::READ);
-            self.open_write(&creds, &parent.uuid, &name, existing, truncate)
-                .await?
+            // Only TRUNC empties the file (default SFTP put uses
+            // WRITE|CREATE|TRUNC, so that's the common path); append, resume
+            // and in-place writes keep the old content, materialized lazily.
+            let truncate = open_truncates(existing.is_some(), pflags);
+            let append = pflags.contains(OpenFlags::APPEND);
+            Handle::Write(
+                self.open_write(&creds, &parent.uuid, &name, existing, truncate, append)
+                    .await?,
+            )
         } else {
             let f = existing.ok_or(StatusCode::NoSuchFile)?;
             self.open_read(&creds, f)
@@ -994,6 +1163,14 @@ impl russh_sftp::server::Handler for SftpSession {
         // checked_add: a client-supplied offset near u64::MAX combined with any
         // len must not silently wrap to a small value and sail past the size
         // gate below (release builds wrap on overflow instead of panicking).
+        // APPEND: the client's offset is ignored; the write lands at the end
+        // of the (materialized) content. `size` is the pre-download size until
+        // then, which is what the old content will occupy.
+        let offset = if ws.append {
+            ws.size.load(Ordering::SeqCst)
+        } else {
+            offset
+        };
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| to_status(anyhow::anyhow!("write offset {offset} + len {} overflows", data.len())))?;
@@ -1071,6 +1248,15 @@ impl russh_sftp::server::Handler for SftpSession {
             .await
             .map_err(to_status)?
             .ok_or(StatusCode::NoSuchFile)?;
+        // Only an empty folder goes (trashing one takes its whole subtree).
+        // SFTP v3 has no "not empty" status; OpenSSH's server answers FAILURE.
+        if tree::folder_has_children(&api, &creds.token, &f.uuid, &self.inner.cache)
+            .await
+            .map_err(to_status)?
+        {
+            log(&format!("[RMDIR] {path}: not empty"));
+            return Err(StatusCode::Failure);
+        }
         if self.inner.delete_permanently {
             api.delete_folder(&creds.token, &f.uuid).await.map_err(to_status)?;
         } else {
@@ -1214,5 +1400,142 @@ fn ok_status(id: u32) -> Status {
         status_code: StatusCode::Ok,
         error_message: "Ok".to_string(),
         language_tag: "en-US".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_open_truncates_only_on_trunc_or_new_file() {
+        let w = OpenFlags::WRITE;
+        // Existing file: append / resume / offset write keep content.
+        assert!(!open_truncates(true, w));
+        assert!(!open_truncates(true, w | OpenFlags::APPEND));
+        assert!(!open_truncates(true, w | OpenFlags::CREATE));
+        assert!(!open_truncates(true, w | OpenFlags::READ));
+        // Explicit TRUNC empties it.
+        assert!(open_truncates(true, w | OpenFlags::CREATE | OpenFlags::TRUNCATE));
+        // A brand-new file always starts empty.
+        assert!(open_truncates(false, w | OpenFlags::CREATE));
+    }
+
+    /// Wire size of one entry as russh-sftp actually encodes it.
+    fn encoded_len(f: &File) -> usize {
+        russh_sftp::ser::to_bytes(f).unwrap().len()
+    }
+
+    /// Page a listing the way `readdir` does; returns the batches.
+    fn page(files: &[File], budget: usize) -> Vec<&[File]> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < files.len() {
+            let end = readdir_batch_end(files, pos, budget);
+            assert!(end > pos, "a batch must make progress");
+            out.push(&files[pos..end]);
+            pos = end;
+        }
+        out
+    }
+
+    #[test]
+    fn readdir_pages_large_listing_under_byte_budget() {
+        let mut files = vec![
+            File::new(".", attrs_dir("2024-01-01T00:00:00Z")),
+            File::new("..", attrs_dir("2024-01-01T00:00:00Z")),
+        ];
+        for i in 0..800 {
+            let name = format!("{i:04}-{}", "x".repeat(200));
+            files.push(File::new(name, attrs_file(u64::MAX, "2024-01-01T00:00:00Z")));
+        }
+        // The estimate never undercounts the real encoding.
+        for f in &files {
+            assert!(name_entry_wire_len(f) >= encoded_len(f));
+        }
+
+        let batches = page(&files, READDIR_BATCH_BYTES);
+        assert!(batches.len() > 1);
+        for b in &batches {
+            let bytes: usize = b.iter().map(encoded_len).sum();
+            assert!(bytes <= READDIR_BATCH_BYTES, "batch of {bytes} bytes");
+        }
+        // Order preserved, nothing lost or duplicated.
+        let names: Vec<&str> = batches
+            .iter()
+            .flat_map(|b| b.iter())
+            .map(|f| f.filename.as_str())
+            .collect();
+        let want: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(names, want);
+    }
+
+    #[test]
+    fn readdir_sends_an_oversized_entry_alone() {
+        let big = File::new("y".repeat(5000), attrs_file(1, "2024-01-01T00:00:00Z"));
+        let small = File::new("a", attrs_file(1, "2024-01-01T00:00:00Z"));
+        let files = vec![small.clone(), big, small];
+        let batches = page(&files, 1024);
+        let sizes: Vec<usize> = batches.iter().map(|b| b.len()).collect();
+        assert_eq!(sizes, vec![1, 1, 1]);
+        assert_eq!(batches[1][0].filename.len(), 5000);
+    }
+
+    #[test]
+    fn ct_eq_matches_plain_equality() {
+        let cases = [
+            ("", ""),
+            ("pw", "pw"),
+            ("pw", "pW"),
+            ("pw", "pw2"),
+            ("pw2", "pw"),
+            ("", "x"),
+            ("x", ""),
+        ];
+        for (a, b) in cases {
+            assert_eq!(ct_eq(a.as_bytes(), b.as_bytes()), a == b, "{a:?} vs {b:?}");
+        }
+    }
+
+    /// A download that dies mid-file restarts once from where it stopped; one
+    /// that keeps dying is an error, never a short/empty (EOF) read below the
+    /// file's size; a healthy stream still reads to EOF.
+    #[tokio::test]
+    async fn dead_read_stream_is_not_eof() {
+        use crate::serve::read_stream::FakeDownloads;
+        let reader = |size: u64| ReadState {
+            file_id: "file".into(),
+            bucket: String::new(),
+            mnemonic: String::new(),
+            net_user: String::new(),
+            net_pass: String::new(),
+            size,
+            stream: tokio::sync::Mutex::new(None),
+            recent: tokio::sync::Mutex::new(RecentWindow::new(0)),
+        };
+        let start = |dl: &FakeDownloads, at: u64| {
+            let (reader, task, failed) = dl.start(at);
+            ReadStream { reader, pos: at, task, failed }
+        };
+
+        let dl = FakeDownloads::new(600_000, &[100_000]);
+        let rs = reader(600_000);
+        let got = rs.read_at_with(0, 600_000, |at| start(&dl, at)).await.unwrap();
+        assert_eq!(got, *dl.data);
+        assert_eq!(*dl.starts.lock().unwrap(), vec![0, 100_000]);
+
+        let dl = FakeDownloads::new(600_000, &[100_000; 8]);
+        let rs = reader(600_000);
+        let err = rs.read_at_with(0, 200_000, |at| start(&dl, at)).await.unwrap_err();
+        assert!(matches!(err, StatusCode::Failure));
+        assert!(rs.read_at_with(100_000, 4096, |at| start(&dl, at)).await.is_err());
+
+        let dl = FakeDownloads::new(300_000, &[]);
+        let rs = reader(300_000);
+        let got = rs.read_at_with(299_990, 4096, |at| start(&dl, at)).await.unwrap();
+        assert_eq!(got, dl.data[299_990..]);
+        let got = rs.read_at_with(0, 1000, |at| start(&dl, at)).await.unwrap();
+        assert_eq!(got, dl.data[..1000]);
+        assert!(rs.read_at_with(300_000, 4096, |at| start(&dl, at)).await.unwrap().is_empty());
     }
 }

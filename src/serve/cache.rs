@@ -24,8 +24,17 @@
 //! overlay, and every listing — live or cached — is patched with it
 //! (`apply_files`/`apply_folders`) until the overlay entry expires. The overlay
 //! is independent of the TTL, so it works with caching disabled too.
+//!
+//! A listing fetch can also *race* a mutation: started before the write, it
+//! returns after the write recorded itself and would `put` a listing that
+//! predates it — outliving the overlay for the rest of the TTL (a just-created
+//! file vanishing, a deleted one coming back, for minutes). So every recorded
+//! mutation, invalidation and clear advances a generation counter; a fetch
+//! takes a [`Ticket`] before its request and its `put` is dropped if the
+//! generation moved meanwhile.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -48,6 +57,10 @@ struct Entry<T> {
     expires: Instant,
 }
 
+/// The cache generation a listing fetch started at (see [`FolderCache::ticket`]).
+#[derive(Clone, Copy)]
+pub struct Ticket(u64);
+
 /// TTL cache of `folder_uuid -> [subfolders]` and `folder_uuid -> [subfiles]`.
 /// A TTL of 0 disables it entirely (every `get` misses and nothing is stored).
 pub struct FolderCache {
@@ -55,6 +68,10 @@ pub struct FolderCache {
     folders: Mutex<HashMap<String, Entry<Vec<FolderItem>>>>,
     files: Mutex<HashMap<String, Entry<Vec<FileItem>>>>,
     recent: Mutex<HashMap<String, Entry<Recent>>>,
+    /// Advanced by every mutation this process records (see the module doc).
+    /// One counter for all folders: a move's old parent isn't always known,
+    /// and only fetches in flight across a mutation lose their store.
+    generation: AtomicU64,
 }
 
 impl FolderCache {
@@ -64,7 +81,25 @@ impl FolderCache {
             folders: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
             recent: Mutex::new(HashMap::new()),
+            generation: AtomicU64::new(0),
         }
+    }
+
+    /// Take before fetching a listing that will be `put`: the store is
+    /// dropped if any mutation was recorded between the two.
+    pub fn ticket(&self) -> Ticket {
+        Ticket(self.generation.load(Ordering::SeqCst))
+    }
+
+    /// Mark a mutation. Callers advance the generation *before* taking a map
+    /// lock to drop entries, and `put` compares it under that lock, so a
+    /// stale store either sees the new generation or lands before the drop.
+    fn bump(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn is_current(&self, ticket: Ticket) -> bool {
+        self.generation.load(Ordering::SeqCst) == ticket.0
     }
 
     /// Whether caching is on (TTL > 0).
@@ -88,13 +123,17 @@ impl FolderCache {
         }
     }
 
-    /// Store the subfolder listing for `folder_uuid` with a fresh TTL.
-    pub fn put(&self, folder_uuid: &str, folders: Vec<FolderItem>) {
+    /// Store the subfolder listing for `folder_uuid` with a fresh TTL, unless
+    /// a mutation was recorded since `ticket` (the listing may predate it).
+    pub fn put(&self, folder_uuid: &str, folders: Vec<FolderItem>, ticket: Ticket) {
         if !self.enabled() {
             return;
         }
         let entry = Entry { items: folders, expires: Instant::now() + self.ttl };
-        self.folders.lock().unwrap().insert(folder_uuid.to_string(), entry);
+        let mut map = self.folders.lock().unwrap();
+        if self.is_current(ticket) {
+            map.insert(folder_uuid.to_string(), entry);
+        }
     }
 
     /// Cached subfiles for `folder_uuid`, if present and unexpired.
@@ -113,13 +152,16 @@ impl FolderCache {
         }
     }
 
-    /// Store the subfile listing for `folder_uuid` with a fresh TTL.
-    pub fn put_files(&self, folder_uuid: &str, files: Vec<FileItem>) {
+    /// File counterpart of [`Self::put`].
+    pub fn put_files(&self, folder_uuid: &str, files: Vec<FileItem>, ticket: Ticket) {
         if !self.enabled() {
             return;
         }
         let entry = Entry { items: files, expires: Instant::now() + self.ttl };
-        self.files.lock().unwrap().insert(folder_uuid.to_string(), entry);
+        let mut map = self.files.lock().unwrap();
+        if self.is_current(ticket) {
+            map.insert(folder_uuid.to_string(), entry);
+        }
     }
 
     /// Drop one folder's cached listings, both kinds (e.g. after creating a
@@ -128,6 +170,7 @@ impl FolderCache {
         if !self.enabled() {
             return;
         }
+        self.bump();
         self.folders.lock().unwrap().remove(folder_uuid);
         self.files.lock().unwrap().remove(folder_uuid);
     }
@@ -137,6 +180,7 @@ impl FolderCache {
         if !self.enabled() {
             return;
         }
+        self.bump();
         self.folders.lock().unwrap().clear();
         self.files.lock().unwrap().clear();
     }
@@ -147,6 +191,9 @@ impl FolderCache {
         if uuid.is_empty() {
             return;
         }
+        // The item may have left a folder this call doesn't name (a move, a
+        // delete): no listing fetched before now may be stored.
+        self.bump();
         let now = Instant::now();
         let mut map = self.recent.lock().unwrap();
         map.retain(|_, e| e.expires > now);
@@ -194,6 +241,7 @@ impl FolderCache {
     /// it as the API does (for a change it couldn't record precisely).
     #[cfg_attr(not(windows), allow(dead_code))] // used by the WinFSP backend
     pub fn forget(&self, uuid: &str) {
+        self.bump();
         self.recent.lock().unwrap().remove(uuid);
     }
 
@@ -378,6 +426,30 @@ mod tests {
             creation_time: String::new(),
             modification_time: String::new(),
         }
+    }
+
+    #[test]
+    fn a_fetch_racing_a_mutation_is_not_stored() {
+        let cache = FolderCache::new(300);
+        // Fetch begins, a delete is recorded while it is in flight, then the
+        // (pre-delete) listing comes back.
+        let ticket = cache.ticket();
+        cache.record_gone("gone");
+        cache.put_files("p", vec![file("gone", "g", 1)], ticket);
+        assert!(cache.get_files("p").is_none());
+        // Same for a create into the folder, and for folder listings.
+        let ticket = cache.ticket();
+        cache.record_file("p", file("new", "n", 1));
+        cache.put_files("p", vec![], ticket);
+        assert!(cache.get_files("p").is_none());
+        let ticket = cache.ticket();
+        cache.invalidate("p");
+        cache.put("p", vec![], ticket);
+        assert!(cache.get("p").is_none());
+        // A fetch that started after the mutation is stored normally.
+        let ticket = cache.ticket();
+        cache.put_files("p", vec![file("new", "n", 1)], ticket);
+        assert_eq!(cache.get_files("p").map(|v| v.len()), Some(1));
     }
 
     #[test]

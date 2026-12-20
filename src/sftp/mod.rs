@@ -1,5 +1,4 @@
-//! SFTP server mode. Serves an Internxt Drive (or active workspace, or a chosen
-//! subfolder) as an SFTP share, reachable with `sftp`, `scp -s`, WinSCP,
+//! SFTP server mode. Serves an Internxt Drive (or a chosen subfolder) as an SFTP share, reachable with `sftp`, `scp -s`, WinSCP,
 //! FileZilla, or a `sshfs` mount.
 //!
 //! Runs in the foreground like the other `serve` backends: it binds, then blocks
@@ -19,6 +18,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use russh::keys::{Algorithm, PrivateKey};
+use russh::{MethodKind, MethodSet};
 use russh::server::{Config as RusshConfig, Server as _};
 
 use internxt_core::config;
@@ -37,7 +37,7 @@ pub struct SftpConfig {
     /// Username required from clients.
     pub username: String,
     /// Password required from clients. `None` = accept any password (the
-    /// username is still required).
+    /// username is still required) — only allowed on a loopback bind.
     pub password: Option<String>,
     /// SSH host private key file (OpenSSH/PEM). `None` = generate an ephemeral
     /// key on each start.
@@ -103,6 +103,25 @@ pub async fn serve(
         .next()
         .ok_or_else(|| anyhow!("no address resolved for {}:{}", config.host, config.port))?;
 
+    // No password = any password. Only tolerable when nothing but this machine
+    // can reach the listener; anything else must set one (SFTP has no
+    // anonymous convention to fall back on, unlike SMB guest shares).
+    if config.password.is_none() {
+        if !addr.ip().is_loopback() {
+            return Err(anyhow!(
+                "refusing to serve SFTP on {} ({}) without --sftp-password: any client \
+                 that can reach it could read and change your Drive. Set --sftp-password, \
+                 or bind a loopback address (the default 127.0.0.1)",
+                config.host,
+                addr.ip()
+            ));
+        }
+        crate::serve::log::warn(&format!(
+            "[sftp] WARNING: no --sftp-password: any password is accepted, so every user and \
+             process on this machine can open your Drive at {addr}"
+        ));
+    }
+
     // Host key: an explicit `--sftp-host-key` path, else a persistent key in the
     // CLI data dir (generated once, reused after) so clients don't see a changed
     // fingerprint on every restart.
@@ -129,6 +148,9 @@ pub async fn serve(
         auth_rejection_time: Duration::from_secs(2),
         auth_rejection_time_initial: Some(Duration::from_secs(0)),
         keys: vec![host_key],
+        // Password is the only method the handler can accept; don't offer
+        // publickey / keyboard-interactive / none.
+        methods: MethodSet::from(&[MethodKind::Password][..]),
         ..Default::default()
     });
 

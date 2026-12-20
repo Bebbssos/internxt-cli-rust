@@ -344,7 +344,7 @@ pub async fn compare_folder(
         let mut diffs = Vec::new();
         for (subdir, uuid) in leaves {
             let mut sub_diffs =
-                diff_one_folder(&root.join(&subdir), &uuid, metadata_only, check_modified, list_all, &creds, &api)
+                diff_one_folder(&crate::paths::join_local(root, &subdir)?, &uuid, metadata_only, check_modified, list_all, &creds, &api)
                     .await?;
             // Prefix with the leaf so diffs from different children (e.g.
             // `drive` vs. a device) stay distinguishable once merged.
@@ -393,10 +393,48 @@ async fn diff_one_folder(
     sync::walk_local(root, root, "", false, &mut local_files, &mut local_dirs);
 
     output::status("Scanning remote tree...");
-    let (remote_files, remote_dirs) = sync::build_remote_tree(api, &creds.token, remote_uuid).await?;
+    let sync::RemoteInventory {
+        files: remote_files,
+        dirs: remote_dirs,
+        unsafe_names,
+        collisions: remote_collisions,
+    } = sync::build_remote_tree(api, &creds.token, remote_uuid).await?;
+    // Same treatment as `sync`: a remote name that can't be a local one is a
+    // difference of its own, and a local look-alike isn't reported as missing
+    // on Drive (its twin is there, just not comparable).
+    local_files.retain(|rel, _| !sync::shadowed(&unsafe_names, rel));
+    local_dirs.retain(|rel| !sync::shadowed(&unsafe_names, rel));
+    // Files are matched on the key `sync` uses (`foo.` is stored as `foo`).
+    // A key shared by several files on either side can't be compared at all.
+    let (mut local_files, mut collisions) = sync::key_by_drive_name(local_files);
+    collisions.extend(remote_collisions);
+    let collided: BTreeSet<String> = collisions.iter().map(|c| c.key.clone()).collect();
+    local_files.retain(|key, _| !collided.contains(key));
 
     let net = crate::net_client::network_api(creds.net_user(), creds.net_pass());
     let mut diffs: Vec<Difference> = Vec::new();
+
+    for u in &unsafe_names {
+        diffs.push(Difference {
+            kind: if u.is_folder { "folder" } else { "file" },
+            path: u.rel(),
+            detail: format!("exists on Drive but can't be compared locally: {}", u.reason),
+        });
+        if !list_all {
+            return Ok(diffs);
+        }
+    }
+
+    for c in &collisions {
+        diffs.push(Difference {
+            kind: "file",
+            path: c.key.clone(),
+            detail: format!("can't be compared: {}", c.reason()),
+        });
+        if !list_all {
+            return Ok(diffs);
+        }
+    }
 
     // 1. Directory presence (excluding "" == the compared root itself).
     let local_dir_set: BTreeSet<&str> = local_dirs.iter().map(|s| s.as_str()).collect();
@@ -435,20 +473,20 @@ async fn diff_one_folder(
     all_files.extend(remote_files.keys());
     for rel in all_files {
         match (local_files.get(rel), remote_files.get(rel)) {
-            (Some(_), None) => {
+            (Some(lf), None) => {
                 diffs.push(Difference {
                     kind: "file",
-                    path: rel.clone(),
+                    path: lf.rel.clone(),
                     detail: "file exists locally but not on Drive".to_string(),
                 });
                 if !list_all {
                     return Ok(diffs);
                 }
             }
-            (None, Some(_)) => {
+            (None, Some(rf)) => {
                 diffs.push(Difference {
                     kind: "file",
-                    path: rel.clone(),
+                    path: rf.rel.clone(),
                     detail: "file exists on Drive but not locally".to_string(),
                 });
                 if !list_all {

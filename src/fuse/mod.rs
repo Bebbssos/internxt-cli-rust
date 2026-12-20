@@ -1,5 +1,5 @@
-//! FUSE/WinFSP mount mode. Mounts an Internxt Drive (or active workspace, or a
-//! chosen subfolder) as a local filesystem, so the Drive can be browsed and
+//! FUSE/WinFSP mount mode. Mounts an Internxt Drive (or a chosen
+//! subfolder) as a local filesystem, so the Drive can be browsed and
 //! edited with ordinary tools. One Cargo feature (`fuse`) everywhere; the
 //! backend library is picked per target_os — `fuser` on Unix (`unix.rs`,
 //! Linux/macOS/FreeBSD/…), `winfsp_wrs`/WinFSP on Windows (`windows.rs`).

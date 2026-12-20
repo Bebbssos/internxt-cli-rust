@@ -12,6 +12,3 @@
 # Editor / OS
 .DS_Store
 *.swp
-
-# Generated crypto reference vectors (non-deterministic; needs /upstream to regenerate)
-/scripts/ref-keys.json

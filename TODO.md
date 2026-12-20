@@ -37,9 +37,6 @@ diff upstream against them to find changes worth pulling in.
 ## Feature gaps in already-ported commands
 
 ### Auth
-- SSO login drops the kyber private key (universal link never carries it; the
-  refresh endpoint returns it still-encrypted, no password to decrypt). ecc-only
-  workspaces work; hybrid-Kyber workspaces need `login-legacy`. Matches upstream.
 - Login with generated PGP/Kyber keys (`/auth/cli/login/access`). We use
   `/auth/login/access` WITHOUT keys; fine for existing accounts (the server
   returns the stored keys), but registration / key-update paths are unsupported.
@@ -132,7 +129,7 @@ diff upstream against them to find changes worth pulling in.
 
 `internxt-core` gained a batch of Drive endpoints (core PRs #10-#17: path lookup,
 typed file limits, file versions, folder tree/stats/duplicate checks, recents,
-public keys, workspace admin, sharings). The engine side is done and the `dev`
+public keys, sharings). The engine side is done and the `dev`
 branch tracks core's git `main`; what follows is the CLI-side surface that uses
 them. One PR each, all based on `dev`.
 

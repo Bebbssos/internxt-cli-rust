@@ -8,7 +8,7 @@ Unofficial **Rust port of Internxt CLI** (official = Node/TypeScript). Goal: fas
 less memory, single static binary, fully streaming transfers. Not affiliated with Internxt.
 
 Commands: login (legacy + SSO), file/folder transfers, drive management, thumbnails,
-workspaces, one-way sync, multi-protocol **serve** (WebDAV/FUSE/SMB/NFS/SFTP) + `mount`
+one-way sync, multi-protocol **serve** (WebDAV/FUSE/SMB/NFS/SFTP) + `mount`
 shortcut. Global `--json`. Full list: `internxt --help`.
 
 Roadmap: [TODO.md](TODO.md). Engine crate: [internxt-core](https://github.com/Bebbssos/internxt-core-rust).
@@ -42,15 +42,11 @@ preserve when adding features: engine logic in core, UX/IO in cli.
 
 - **Crypto is byte-for-byte compatible with node**, checked against reference test
   vectors. Touching crypto → run `cargo test` before considering it done.
-- **SSO login can't carry the Kyber key** (the callback link/refresh never exposes it
-  decrypted) — hybrid-Kyber workspaces need legacy (password) login instead.
-- **Workspaces are a separate context**, not just a filter: their own bucket, network
-  credentials, and mnemonic. Switching workspace changes where drive calls and
-  transfers route. `IXR_WORKSPACE_ID` sets the workspace for one invocation only
-  (scoped like `IXR_USER` — never persisted, never touches what `workspaces use`
-  left active). Upstream removed workspaces entirely in 1.6.9 (along with its docker
-  `INXT_WORKSPACE_ID`), so this is now ixr-only, with no upstream source to mirror;
-  workspace listings still use offset endpoints Internxt has deprecated.
+- **Workspaces are removed** (as upstream did in 1.6.9), from ixr and core: every
+  command acts on the personal drive. Private (ecc/Kyber) keys were only needed for
+  workspaces and are no longer kept, so SSO login has no Kyber gap any more. Old credentials files with a saved workspace
+  still load (it's dropped on the next write); a set `IXR_WORKSPACE_ID` is an error,
+  not ignored, so scripts can't silently write to the personal drive instead.
 - **Thumbnails are best-effort**, generated automatically after upload, silenceable via
   an env kill switch, and only visible through the folder-listing endpoint — the
   single-file metadata endpoint doesn't include them.

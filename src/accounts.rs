@@ -1,6 +1,5 @@
 //! Multi-account management: `accounts list` / `accounts switch`. No official
-//! CLI equivalent (it only supports one account at a time). Mirrors
-//! `workspaces.rs`'s style for listing/picking.
+//! CLI equivalent (it only supports one account at a time).
 
 use anyhow::{anyhow, Result};
 use serde_json::json;

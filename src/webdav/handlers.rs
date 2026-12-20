@@ -17,6 +17,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use super::etag;
+use super::precondition;
 use super::resource::{self, DriveItem, FolderItem, Resource};
 use super::xml;
 use super::{log, now_rfc3339, status_response, AppError, Ctx};
@@ -428,14 +429,23 @@ pub async fn put(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     // entry up front — see the atomic-replace comment in fuse/fs.rs
     // (finalize_write) for why: delete-then-create leaves a window where a
     // failed upload or create_file_entry call loses the file permanently.
-    let replace_uuid: Option<String> = match existing {
-        Some(DriveItem::Folder(_)) => {
-            return Err(AppError::conflict(
-                "A folder exists on the cloud with the same name",
-            ));
+    if let Some(DriveItem::Folder(_)) = existing {
+        return Err(AppError::conflict(
+            "A folder exists on the cloud with the same name",
+        ));
+    }
+    // `If-Match` / `If-None-Match: *` / `If-Unmodified-Since`: decided before
+    // any of the body is read or uploaded. A small body is drained so the
+    // connection survives the 412 (see `drain_body`).
+    if let Err(e) = check_preconditions(req.headers(), existing.as_ref()) {
+        if content_length.is_some_and(|n| n <= PRECONDITION_DRAIN_MAX) {
+            drain_body(req.into_body()).await;
         }
+        return Err(e);
+    }
+    let replace_uuid: Option<String> = match existing {
         Some(DriveItem::File(f)) => Some(f.uuid),
-        None => None,
+        _ => None,
     };
     let is_replacement = replace_uuid.is_some();
 
@@ -536,10 +546,7 @@ pub async fn put(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     // response's may predate the update), timestamps from the create/replace
     // response where it has them. The same item goes into the cache and feeds
     // the PUT `ETag` (mirrors upstream). For a create that is the tag a later
-    // PROPFIND/GET computes too. A replace answers with the row as it was
-    // before the update, so its tag changes once when the listing catches up
-    // (the cache then adopts Drive's times) — one extra revalidation for the
-    // client, not worth a metadata fetch per PUT.
+    // PROPFIND/GET computes too.
     let mut written = FileItem::written(&result_uuid, &plain, &ftype, size, &file_id, &bucket, &now);
     if let Some(t) = created.updated_at.filter(|t| !t.is_empty()) {
         written.updated_at = t;
@@ -555,7 +562,31 @@ pub async fn put(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
         .modification_time
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| written.updated_at.clone());
-    let put_etag = etag::file_etag(&written);
+    // An in-place replace answers with the row as it was *before* the update,
+    // so its times aren't the ones HEAD/PROPFIND will hash: read the row back.
+    // If that can't confirm what was written, send no `ETag` rather than one
+    // that never matches (a client would then fail every `If-Match`).
+    let mut etag_known = true;
+    if replace_uuid.as_deref() == Some(result_uuid.as_str()) {
+        match api.get_file_meta_value(token, &result_uuid).await {
+            Ok(v) => {
+                let now_listed = tree::parse_file(&v);
+                if now_listed.size == written.size && now_listed.file_id == written.file_id {
+                    written.updated_at = now_listed.updated_at;
+                    written.created_at = now_listed.created_at;
+                    written.creation_time = now_listed.creation_time;
+                    written.modification_time = now_listed.modification_time;
+                } else {
+                    etag_known = false;
+                }
+            }
+            Err(e) => {
+                crate::serve::log::warn(&format!("[PUT] reading back {} failed: {e:#}", resource.url));
+                etag_known = false;
+            }
+        }
+    }
+    let put_etag = etag_known.then(|| etag::file_etag(&written));
 
     if let Some(tmp) = &retained_tmp {
         crate::serve::thumbnail::upload_thumbnail_best_effort(
@@ -581,11 +612,11 @@ pub async fn put(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     } else {
         StatusCode::CREATED
     };
-    Ok(Response::builder()
-        .status(status)
-        .header("ETag", etag::quoted(&put_etag))
-        .body(Body::empty())
-        .unwrap())
+    let mut builder = Response::builder().status(status);
+    if let Some(tag) = &put_etag {
+        builder = builder.header("ETag", etag::quoted(tag));
+    }
+    Ok(builder.body(Body::empty()).unwrap())
 }
 
 /// A temp file that deletes itself on drop. Used to spool an unknown-length PUT.
@@ -672,9 +703,15 @@ pub async fn mkcol(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
 
 pub async fn delete(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     let resource = Resource::parse(req.uri().path());
+    // The served root is the whole share (possibly the account root): never
+    // trash it from a client request.
+    if resource.components.is_empty() {
+        return Err(AppError::forbidden("Cannot delete the root collection"));
+    }
     let creds = ctx.creds();
     let token = &creds.token;
     let api = DriveApi::for_credentials(&creds);
+    refuse_virtual_parent(ctx, &api, token, &resource, "Cannot delete").await?;
     let item = resource::resolve_item(
         &api,
         token,
@@ -691,6 +728,8 @@ pub async fn delete(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
         ))
     })?;
 
+    check_preconditions(req.headers(), Some(&item))?;
+
     delete_or_trash(ctx, &api, token, &item).await?;
     ctx.cache.record_gone(item.uuid());
     // The removed item's parent listing (folder or file) changed and its
@@ -706,10 +745,10 @@ async fn delete_or_trash(
     api: &DriveApi,
     token: &str,
     item: &DriveItem,
-) -> Result<()> {
+) -> Result<(), AppError> {
     let uuid = item.uuid();
     if tree::is_virtual(uuid) {
-        return Err(anyhow!("Cannot delete a virtual (`//`/`//backups`) folder"));
+        return Err(AppError::forbidden("Cannot delete a virtual (`//`/`//backups`) folder"));
     }
     let type_str = if item.is_folder() { "folder" } else { "file" };
     if ctx.config.delete_permanently {
@@ -782,6 +821,9 @@ pub async fn mv(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
     if tree::is_virtual(item.uuid()) {
         return Err(AppError::forbidden("Cannot move/rename a virtual (`//`/`//backups`) folder"));
     }
+    refuse_virtual_parent(ctx, &api, token, &resource, "Cannot move/rename").await?;
+    // Conditional headers apply to the request URL, i.e. the source.
+    check_preconditions(req.headers(), Some(&item))?;
 
     // Resolve (or create) the destination parent and check it before any
     // destination is replaced, so a refused or failing move loses nothing.
@@ -1059,6 +1101,53 @@ pub async fn lock(ctx: &Ctx, req: Request) -> Result<Response, AppError> {
 
 // ---- shared helpers ----
 
+/// Largest declared body a refused PUT still drains to keep the connection.
+const PRECONDITION_DRAIN_MAX: u64 = 1024 * 1024;
+
+/// 412 unless the request's conditional headers hold for `item` (the target as
+/// it is now; `None` = nothing there). See `precondition`.
+fn check_preconditions(headers: &axum::http::HeaderMap, item: Option<&DriveItem>) -> Result<(), AppError> {
+    let current = item.map(|i| match i {
+        DriveItem::File(f) => precondition::Validators { etag: etag::file_etag(f), updated_at: f.updated_at.clone() },
+        DriveItem::Folder(f) => precondition::Validators { etag: etag::folder_etag(f), updated_at: f.updated_at.clone() },
+    });
+    if precondition::passes(headers, current.as_ref()) {
+        Ok(())
+    } else {
+        Err(AppError::new(StatusCode::PRECONDITION_FAILED, "Precondition failed"))
+    }
+}
+
+/// 403 when `resource`'s parent is a virtual (`//`/`//backups`) folder: its
+/// children are the account root and the backup devices, which every
+/// serve backend treats as read-only (same rule as PUT/MKCOL/MOVE's
+/// destination). A missing parent passes — the caller's own lookup 404s.
+async fn refuse_virtual_parent(
+    ctx: &Ctx,
+    api: &DriveApi,
+    token: &str,
+    resource: &Resource,
+    action: &str,
+) -> Result<(), AppError> {
+    let parent_components = &resource.components[..resource.components.len().saturating_sub(1)];
+    let parent = resource::resolve_folder(
+        api,
+        token,
+        &ctx.root_folder,
+        &ctx.root_updated_at,
+        parent_components,
+        &ctx.cache,
+    )
+    .await?;
+    if parent.is_some_and(|p| tree::is_virtual(&p.uuid)) {
+        return Err(AppError::forbidden(format!(
+            "{action} '{}': it is inside a virtual (`//`/`//backups`) folder",
+            resource.url
+        )));
+    }
+    Ok(())
+}
+
 /// Create every folder in `components` under the root, honoring `create_full_path`.
 async fn create_parents(
     ctx: &Ctx,
@@ -1101,6 +1190,15 @@ async fn get_or_create_child(
     parent_uuid: &str,
     name: &str,
 ) -> Result<FolderItem, AppError> {
+    // A virtual folder lists only its synthetic children; never send its
+    // sentinel uuid to the API as a parent (e.g. a `--create-full-path` PUT to
+    // `/backups/<new>/f`).
+    if tree::is_virtual(parent_uuid) {
+        if let Some(f) = resource::find_folder(api, token, parent_uuid, name, &ctx.cache).await? {
+            return Ok(f);
+        }
+        return Err(AppError::forbidden("Cannot create a folder in a virtual (`//`/`//backups`) folder"));
+    }
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..FOLDER_CREATE_ATTEMPTS {
         // `find_folder` already bypasses a stale cache hit on a name miss, so a

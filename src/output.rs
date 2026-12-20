@@ -131,6 +131,45 @@ pub fn status_err(msg: &str) {
     }
 }
 
+/// Writes interactive prompt text (no newline added): stdout normally, stderr
+/// in JSON mode so stdout carries only the JSON document.
+pub fn prompt_text(msg: &str) {
+    use std::io::Write;
+    if is_json() {
+        eprint!("{msg}");
+        std::io::stderr().flush().ok();
+    } else {
+        print!("{msg}");
+        std::io::stdout().flush().ok();
+    }
+}
+
+/// Prompts (see [`prompt_text`]) and reads one trimmed line from stdin. Stdin
+/// at EOF (nothing piped, `</dev/null`) is an error naming `flag`, not "".
+pub fn prompt_line(msg: &str, flag: &str) -> anyhow::Result<String> {
+    prompt_text(msg);
+    let mut s = String::new();
+    if std::io::stdin().read_line(&mut s)? == 0 {
+        return Err(anyhow::anyhow!("No value provided for required flag: {flag}"));
+    }
+    Ok(s.trim().to_string())
+}
+
+/// Prompts for a password: on the terminal without echo when stdin is one,
+/// else (piped input) like [`prompt_line`], keeping inner/edge spaces.
+pub fn prompt_password(msg: &str, flag: &str) -> anyhow::Result<String> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        return Ok(rpassword::prompt_password(msg)?);
+    }
+    prompt_text(msg);
+    let mut s = String::new();
+    if std::io::stdin().read_line(&mut s)? == 0 {
+        return Err(anyhow::anyhow!("No value provided for required flag: {flag}"));
+    }
+    Ok(s.trim_end_matches(['\r', '\n']).to_string())
+}
+
 /// A byte-oriented progress bar for transfers, drawn on stderr (so it never
 /// pollutes piped stdout data). Returns a hidden bar in JSON mode. `verb` is the
 /// leading label, e.g. "Uploading" / "Downloading".

@@ -324,7 +324,7 @@ pub async fn download(
     };
     let filename = format!("{name}-thumbnail.{ext}");
     let dir = directory.filter(|d| !d.trim().is_empty()).unwrap_or(".");
-    let out = Path::new(dir).join(&filename);
+    let out = crate::paths::join_local(Path::new(dir), crate::paths::local_component(&filename)?)?;
     if out.exists() && !overwrite {
         return Err(anyhow!(
             "File already exists, use --overwrite to overwrite: {}",

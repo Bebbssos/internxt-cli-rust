@@ -7,6 +7,11 @@ use chrono::{DateTime, Utc};
 const XML_HEADER: &str = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>";
 
 /// Escape text for use inside an XML element body / attribute.
+///
+/// Characters XML 1.0 can't carry at all (C0 controls other than tab/LF/CR,
+/// U+FFFE/U+FFFF — not even as character references) become U+FFFD: Drive
+/// accepts them in names, and one raw in a listing made the whole multistatus
+/// ill-formed, so clients couldn't list the folder.
 pub fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -16,6 +21,8 @@ pub fn escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(c),
+            c if c < ' ' || c == '\u{FFFE}' || c == '\u{FFFF}' => out.push('\u{FFFD}'),
             _ => out.push(c),
         }
     }
@@ -121,4 +128,21 @@ pub fn lock_discovery(lock_token: &str, href: &str, depth: &str, timeout: &str) 
         token = escape(lock_token),
         href = encode_href(href),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_illegal_chars_never_reach_the_document() {
+        assert_eq!(escape("a\u{1}b\u{1f}c\u{FFFF}"), "a\u{FFFD}b\u{FFFD}c\u{FFFD}");
+        assert_eq!(escape("t\tl\nr\r<&>"), "t\tl\nr\r&lt;&amp;&gt;");
+        // In hrefs every non-unreserved byte is percent-encoded, controls too.
+        assert_eq!(encode_href("/a\u{1}b/\u{7f}"), "/a%01b/%7F");
+        let doc = file_response("/x\u{1}.txt", "x\u{1}.txt", "text/plain", "", 1, "e");
+        assert!(!doc.chars().any(|c| c < ' '), "{doc:?}");
+        assert!(doc.contains("<D:href>/x%01.txt</D:href>"));
+        assert!(doc.contains("<D:displayname>x\u{FFFD}.txt</D:displayname>"));
+    }
 }

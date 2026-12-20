@@ -40,24 +40,17 @@ fn to_rfc3339(t: SystemTime) -> String {
 /// not a filesystem path — it's validated to reject a `/` before being split, so a
 /// name like `"a/b"` errors instead of silently splitting to just `"b"`.
 /// `fallback_path` is only used when `explicit_name` is absent, and is always a
-/// genuine filesystem path (e.g. `--file`'s path), so splitting it with
-/// `file_stem`/`extension` is fine as-is.
+/// genuine filesystem path (e.g. `--file`'s path), so its last component is
+/// split as-is. Both go through [`crate::paths::split_file_name`].
 fn derive_name_parts(explicit_name: Option<&str>, fallback_path: &Path) -> Result<(String, String)> {
     if let Some(n) = explicit_name {
         crate::paths::validate_name(n)?;
     }
     let name_path = explicit_name.map(Path::new).unwrap_or(fallback_path);
-    let stem = name_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file")
-        .to_string();
-    let file_type = name_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    Ok((stem, file_type))
+    match name_path.file_name().and_then(|s| s.to_str()) {
+        Some(n) => Ok(crate::paths::split_file_name(n)),
+        None => Ok(("file".to_string(), String::new())),
+    }
 }
 
 /// The Drive `type` a local path is stored under: its extension without the dot,
@@ -66,10 +59,10 @@ fn derive_name_parts(explicit_name: Option<&str>, fallback_path: &Path) -> Resul
 /// itself will send — look it up under a different type and the collision is
 /// missed, so the create fails with a 409 instead of replacing.
 fn drive_file_type(path: &Path) -> String {
-    path.extension()
+    path.file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string()
+        .map(|n| crate::paths::split_file_name(n).1)
+        .unwrap_or_default()
 }
 
 /// The `(plain name, type)` key a `check_duplicate_files` record answers under.
@@ -234,7 +227,7 @@ pub async fn upload_file(
 
     try_upload_thumbnail(&creds, &drive_file.uuid, &file_type, path, size).await;
 
-    emit_upload_success(&creds, &drive_file, existing.is_some());
+    emit_upload_success(&drive_file, existing.is_some());
     Ok(())
 }
 
@@ -349,19 +342,20 @@ async fn upload_from_stdin(
             } else {
                 crate::output::status(&format!("Uploading {} bytes from stdin...", tmp.size));
                 let pb = crate::output::progress_bar(tmp.size, "Uploading");
-                let id = upload_file_to_network(
+                let size = tmp.size;
+                let id = upload_stream_to_network(
                     &net,
                     creds.bucket(),
                     creds.mnemonic(),
-                    &tmp.path,
-                    tmp.size,
+                    tmp.file,
+                    size,
                     Some(crate::output::bar_sink(&pb)),
                 )
                 .await?;
                 pb.finish_and_clear();
-                (id, tmp.size)
+                (id, size)
             }
-            // tmp dropped here -> temp file deleted
+            // spool handle dropped by now -> data gone (Unix: already unlinked)
         }
     };
 
@@ -379,7 +373,7 @@ async fn upload_from_stdin(
         overwrite,
     )
     .await?;
-    emit_upload_success(creds, &drive_file, existing.is_some());
+    emit_upload_success(&drive_file, existing.is_some());
     Ok(())
 }
 
@@ -479,21 +473,13 @@ async fn reject_if_more_data<R: tokio::io::AsyncRead + Unpin>(
 }
 
 /// Emit the "File uploaded successfully" line (human + JSON).
-fn emit_upload_success(
-    creds: &internxt_core::models::Credentials,
-    drive_file: &internxt_core::models::DriveFileData,
-    overwritten: bool,
-) {
-    let ws_suffix = creds
-        .workspace_id()
-        .map(|id| format!("?workspaceid={id}"))
-        .unwrap_or_default();
+fn emit_upload_success(drive_file: &internxt_core::models::DriveFileData, overwritten: bool) {
     // upstream says "overwritten" rather than "uploaded" when --overwrite replaced an
     // existing entry; `overwritten` in the JSON is the machine-readable half.
     let verb = if overwritten { "overwritten" } else { "uploaded" };
     crate::output::emit(
         &format!(
-            "File {verb} successfully, view it at {}/file/{}{ws_suffix}",
+            "File {verb} successfully, view it at {}/file/{}",
             config::drive_web_url(),
             drive_file.uuid
         ),
@@ -505,31 +491,66 @@ fn emit_upload_success(
     );
 }
 
-/// A temp file that deletes itself on drop. Used to spool unknown-length stdin.
+/// Spooled unknown-length stdin: an open handle (rewound to the start) plus its size.
+/// The spool holds the plaintext about to be encrypted, so it is created owner-only
+/// and never outlives the process: on Unix the name is unlinked right after the
+/// open (only the fd keeps the data alive, so even Ctrl-C / SIGKILL leave nothing
+/// behind); elsewhere a drop guard removes it on every normal or error exit.
 struct TempSpool {
-    path: PathBuf,
+    file: tokio::fs::File,
     size: u64,
+    #[cfg(not(unix))]
+    _guard: SpoolPathGuard,
 }
 
-impl Drop for TempSpool {
+#[cfg(not(unix))]
+struct SpoolPathGuard(PathBuf);
+
+#[cfg(not(unix))]
+impl Drop for SpoolPathGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
-/// Copy all of stdin into a uniquely-named temp file, returning its path + size.
-async fn spool_stdin_to_temp() -> Result<TempSpool> {
+/// Create a fresh owner-only (0600 on Unix) spool file under the temp dir. On Unix
+/// its name is already unlinked when this returns.
+fn create_spool_file() -> Result<(std::fs::File, PathBuf)> {
     let mut rnd = [0u8; 16];
     rand::rng().fill(&mut rnd);
     let path = std::env::temp_dir().join(format!("internxt-stdin-{}.tmp", hex::encode(rnd)));
-    let mut file = tokio::fs::File::create(&path).await?;
-    // Guard owns the path so a mid-copy error still cleans up.
-    let mut spool = TempSpool { path, size: 0 };
+    let mut opts = std::fs::OpenOptions::new();
+    // create_new: never reuse (or follow a symlink planted at) an existing name.
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let file = opts
+        .open(&path)
+        .with_context(|| format!("creating stdin spool {}", path.display()))?;
+    #[cfg(unix)]
+    std::fs::remove_file(&path)
+        .with_context(|| format!("unlinking stdin spool {}", path.display()))?;
+    Ok((file, path))
+}
+
+/// Copy all of stdin into a private temp spool, returning a handle rewound to the
+/// start + the size.
+async fn spool_stdin_to_temp() -> Result<TempSpool> {
+    use tokio::io::AsyncSeekExt;
+    let (file, _path) = create_spool_file()?;
+    #[cfg(not(unix))]
+    let guard = SpoolPathGuard(_path);
+    let mut file = tokio::fs::File::from_std(file);
     let mut stdin = tokio::io::stdin();
     let size = tokio::io::copy(&mut stdin, &mut file).await?;
     file.flush().await?;
-    spool.size = size;
-    Ok(spool)
+    file.seek(std::io::SeekFrom::Start(0)).await?;
+    Ok(TempSpool {
+        file,
+        size,
+        #[cfg(not(unix))]
+        _guard: guard,
+    })
 }
 
 /// Download + decrypt a file by uuid. Writes to a file under `directory` (default),
@@ -592,7 +613,8 @@ pub async fn download_file(
         None
     } else {
         let dir = directory.filter(|d| !d.trim().is_empty()).unwrap_or(".");
-        let p = Path::new(dir).join(&filename);
+        // The name is the server's — refuse one that would land outside `dir`.
+        let p = crate::paths::join_local(Path::new(dir), crate::paths::local_component(&filename)?)?;
         if p.exists() && !overwrite {
             return Err(anyhow!(
                 "File already exists, use --overwrite to overwrite: {}",
@@ -643,22 +665,16 @@ pub async fn download_file(
     // Safe (non-legacy) writes to a file land in a temp sibling first, renamed into
     // place only on success (mirrors `sync::download_one`); `--legacy-write` writes
     // straight to the destination, matching the old (and official CLI's) behavior.
-    let tmp_path: Option<PathBuf> = match &out_path {
-        Some(p) if !legacy_write => {
-            let mut rnd = [0u8; 8];
-            rand::rng().fill(&mut rnd);
-            Some(p.with_file_name(format!(
-                ".{}.inxt-{}.part",
-                p.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
-                hex::encode(rnd)
-            )))
-        }
-        _ => None,
-    };
-    let write_path = tmp_path.as_deref().or(out_path.as_deref());
-
+    // The part file removes itself on error, drop, or Ctrl-C (see `part_file`).
+    let mut part: Option<crate::part_file::PartFile> = None;
     let mut ctr = Ctr::new(&key, iv);
-    let mut out: Box<dyn AsyncWrite + Unpin + Send> = match write_path {
+    let mut out: Box<dyn AsyncWrite + Unpin + Send> = match &out_path {
+        Some(p) if !legacy_write => {
+            crate::part_file::install_interrupt_cleanup();
+            let (pf, f) = crate::part_file::PartFile::create(p)?;
+            part = Some(pf);
+            Box::new(f)
+        }
         Some(p) => Box::new(tokio::fs::File::create(p).await?),
         None => Box::new(tokio::io::stdout()),
     };
@@ -681,22 +697,14 @@ pub async fn download_file(
     }
     .await;
 
-    if let Err(e) = result {
-        pb.finish_and_clear();
-        if let Some(tmp) = &tmp_path {
-            let _ = tokio::fs::remove_file(tmp).await;
-        }
-        return Err(e);
-    }
     pb.finish_and_clear();
+    // On error `part` drops here and takes the partial file with it.
+    result?;
+    drop(out);
 
-    if let Some(tmp) = &tmp_path {
-        // Safe to unwrap: tmp_path is only set when out_path is Some.
-        let dest = out_path.as_ref().unwrap();
-        if let Err(e) = tokio::fs::rename(tmp, dest).await {
-            let _ = tokio::fs::remove_file(tmp).await;
-            return Err(e.into());
-        }
+    if let Some(pf) = part {
+        // Safe to unwrap: `part` is only set when out_path is Some.
+        pf.persist(out_path.as_ref().unwrap()).await?;
     }
 
     match &out_path {
@@ -756,11 +764,21 @@ fn scan_dir(
         if exclude_empty && meta.len() == 0 {
             return 0;
         }
-        let name = current
-            .file_stem()
+        // A partial download left by an interrupted ixr run is not user data.
+        if current
+            .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("file")
-            .to_string();
+            .is_some_and(crate::part_file::is_part_file_name)
+        {
+            return 0;
+        }
+        // Same split as `drive_file_type` — the two must agree for the
+        // `--overwrite` pre-flight to find the entry the upload collides with.
+        let name = current
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| crate::paths::split_file_name(n).0)
+            .unwrap_or_else(|| "file".to_string());
         files.push(ScanNode {
             name,
             abs: current.to_path_buf(),
@@ -800,7 +818,7 @@ fn scan_dir(
 /// just as well belong to a file that was there before (`upload folder`
 /// merges into existing folders), which stays a failure.
 #[allow(clippy::too_many_arguments)]
-async fn create_entry_retrying(
+pub(crate) async fn create_entry_retrying(
     api: &DriveApi,
     token: &str,
     plain: &str,
@@ -852,7 +870,7 @@ async fn create_entry_retrying(
 /// retry, that 400 counts as success only when the entry really points at
 /// `file_id` now; otherwise it stays a failure. (The server checks this before
 /// deleting the old network object, so a repeat never removes live content.)
-async fn replace_entry_retrying(
+pub(crate) async fn replace_entry_retrying(
     api: &DriveApi,
     token: &str,
     uuid: &str,
@@ -992,6 +1010,28 @@ async fn upload_one_file(
     Ok(())
 }
 
+/// The directory `upload folder` actually walks, and the remote folder name it
+/// gets: the canonical path, so a symlinked root is followed (symlinks *inside*
+/// the tree are still skipped by [`scan_dir`]) and `.`, `..` or a trailing `/.`
+/// name the real directory. A root with no final component (`/`) or a non-UTF-8
+/// one has no usable name and is refused.
+fn upload_root(local: &Path) -> Result<(PathBuf, String)> {
+    let canon = std::fs::canonicalize(local)
+        .with_context(|| format!("resolving {}", local.display()))?;
+    let name = canon
+        .file_name()
+        .ok_or_else(|| {
+            anyhow!(
+                "cannot upload {}: it has no folder name to create on Drive",
+                local.display()
+            )
+        })?
+        .to_str()
+        .ok_or_else(|| anyhow!("cannot upload {}: folder name is not valid UTF-8", canon.display()))?
+        .to_string();
+    Ok((canon, name))
+}
+
 /// Recursively upload a local folder tree to Internxt Drive. With `overwrite`,
 /// files that already exist at their destination are replaced in place rather
 /// than failing on the name clash — the collision lookup is batched, one request per
@@ -1007,11 +1047,12 @@ pub async fn upload_folder(
     let creds = Arc::new(auth::get_auth_details().await?);
     let limit = crate::upload_limit::resolve(limit_args, &creds).await?;
 
-    let root = Path::new(local_path);
-    let md = std::fs::metadata(root).map_err(|_| anyhow!("Not a directory: {local_path}"))?;
+    let md = std::fs::metadata(local_path).map_err(|_| anyhow!("Not a directory: {local_path}"))?;
     if !md.is_dir() {
         return Err(anyhow!("Not a directory: {local_path}"));
     }
+    let (root, root_name) = upload_root(Path::new(local_path))?;
+    let root = root.as_path();
     let dest = {
         let api = DriveApi::for_credentials(&creds);
         crate::paths::resolve_destination_opt(
@@ -1230,11 +1271,7 @@ pub async fn upload_folder(
         return Err(e);
     }
 
-    let root_name = root
-        .file_name()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(local_path));
-    let root_folder_id = folder_map.get(&root_name).cloned().unwrap_or_default();
+    let root_folder_id = folder_map.get(Path::new(&root_name)).cloned().unwrap_or_default();
     let elapsed_ms = timer.elapsed().as_millis();
     let total_uploaded = uploaded.load(Ordering::Relaxed);
     let _ = total_bytes;
@@ -1254,6 +1291,10 @@ pub async fn upload_folder(
             total_uploaded,
             total_bytes,
         ));
+    }
+    // Never report success without the folder the upload went into.
+    if root_folder_id.is_empty() {
+        return Err(anyhow!("the remote folder {root_name:?} was not created"));
     }
 
     // Only mentioned in the human line when it actually happened, so the default
@@ -1283,6 +1324,45 @@ pub async fn upload_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_spool_is_private_and_already_unlinked() {
+        use std::io::{Seek, Write};
+        use std::os::unix::fs::MetadataExt;
+        let (mut f, path) = create_spool_file().unwrap();
+        assert!(!path.exists(), "spool name must not outlive the open");
+        assert_eq!(f.metadata().unwrap().mode() & 0o777, 0o600);
+        // Still usable through the handle.
+        f.write_all(b"abc").unwrap();
+        f.rewind().unwrap();
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut f, &mut s).unwrap();
+        assert_eq!(s, "abc");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_root_names_the_real_directory() {
+        let base = std::env::temp_dir().join(format!("ixr-upload-root-{}", std::process::id()));
+        let real = base.join("realname");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+        let canon = std::fs::canonicalize(&real).unwrap();
+        for p in [
+            real.clone(),
+            base.join("link"),
+            base.join("link/"),
+            real.join("."),
+            real.join("sub/.."),
+        ] {
+            let (root, name) = upload_root(&p).unwrap();
+            assert_eq!(name, "realname", "{}", p.display());
+            assert_eq!(root, canon, "{}", p.display());
+        }
+        assert!(upload_root(Path::new("/")).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     // --- Bug A: under-declared `--size` on `--stdin` must error, not truncate ---
 

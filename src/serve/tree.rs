@@ -1,8 +1,7 @@
 //! Drive-tree navigation shared by the serve backends (WebDAV, FUSE, future
 //! sftp/smb). Resolves a path (a list of name components) to a Drive item by
 //! walking the folder tree from a root using the paginated `subfolders` /
-//! `subfiles` listings — workspace-aware (those calls route through
-//! `/workspaces/{id}/…`) and needing no local database.
+//! `subfiles` listings, needing no local database.
 //!
 //! The WebDAV-specific URL parsing (`Resource`, trailing-slash semantics) lives
 //! in `webdav::resource`; only the protocol-agnostic tree walk is here.
@@ -100,7 +99,7 @@ where
 }
 
 /// A folder from a `create_folder` response, falling back to `name` when the
-/// response (e.g. a workspace one) leaves `plainName` out.
+/// response leaves `plainName` out.
 pub fn created_folder(v: &Value, name: &str) -> FolderItem {
     let mut f = parse_folder(v);
     if f.plain_name.is_empty() {
@@ -110,16 +109,10 @@ pub fn created_folder(v: &Value, name: &str) -> FolderItem {
 }
 
 /// Split a display name into Drive's `plainName` + `type`, the same way every
-/// serve backend's `split_name` does (a dotfile keeps its whole name).
+/// serve backend's `split_name` does (a dotfile keeps its whole name). The
+/// split itself is the CLI-wide [`crate::paths::split_file_name`].
 pub fn split_display_name(name: &str) -> (String, String) {
-    let p = std::path::Path::new(name);
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
-    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-    if stem.is_empty() {
-        (name.to_string(), String::new())
-    } else {
-        (stem.to_string(), ext.to_string())
-    }
+    crate::paths::split_file_name(name)
 }
 
 impl FileItem {
@@ -232,18 +225,18 @@ pub(crate) fn is_virtual(uuid: &str) -> bool {
 /// their real lookup with one check.
 async fn virtual_folder_children(api: &DriveApi, token: &str, folder_uuid: &str) -> Option<Result<Vec<FolderItem>>> {
     if let Some(real_root) = paths::decode_virtual_root(folder_uuid) {
-        let mut out = vec![FolderItem {
-            uuid: real_root.to_string(),
-            plain_name: "drive".to_string(),
-            ..Default::default()
-        }];
-        if !api.is_workspace() {
-            out.push(FolderItem {
+        let out = vec![
+            FolderItem {
+                uuid: real_root.to_string(),
+                plain_name: "drive".to_string(),
+                ..Default::default()
+            },
+            FolderItem {
                 uuid: paths::VIRTUAL_BACKUPS_UUID.to_string(),
                 plain_name: "backups".to_string(),
                 ..Default::default()
-            });
-        }
+            },
+        ];
         return Some(Ok(out));
     }
     if folder_uuid == paths::VIRTUAL_BACKUPS_UUID {
@@ -292,8 +285,9 @@ pub async fn list_folders(
         cache.apply_folders(folder_uuid, &mut hit);
         return Ok(hit);
     }
+    let ticket = cache.ticket();
     let out = fetch_folders_fresh(api, token, folder_uuid, cache).await?;
-    cache.put(folder_uuid, out.clone());
+    cache.put(folder_uuid, out.clone(), ticket);
     Ok(out)
 }
 
@@ -319,14 +313,16 @@ pub async fn find_folder(
         if let Some(f) = cached.iter().find(|f| f.plain_name == name) {
             return Ok(Some(f.clone()));
         }
+        let ticket = cache.ticket();
         let fresh = fetch_folders_fresh(api, token, parent_uuid, cache).await?;
         let found = fresh.iter().find(|f| f.plain_name == name).cloned();
-        cache.put(parent_uuid, fresh);
+        cache.put(parent_uuid, fresh, ticket);
         return Ok(found);
     }
+    let ticket = cache.ticket();
     let out = fetch_folders_fresh(api, token, parent_uuid, cache).await?;
     let found = out.iter().find(|f| f.plain_name == name).cloned();
-    cache.put(parent_uuid, out);
+    cache.put(parent_uuid, out, ticket);
     Ok(found)
 }
 
@@ -354,15 +350,34 @@ pub async fn find_folder_ci(
         if let Some(f) = cached.iter().find(|f| f.plain_name.eq_ignore_ascii_case(name)) {
             return Ok(Some(f.clone()));
         }
+        let ticket = cache.ticket();
         let fresh = fetch_folders_fresh(api, token, parent_uuid, cache).await?;
         let found = fresh.iter().find(|f| f.plain_name.eq_ignore_ascii_case(name)).cloned();
-        cache.put(parent_uuid, fresh);
+        cache.put(parent_uuid, fresh, ticket);
         return Ok(found);
     }
+    let ticket = cache.ticket();
     let out = fetch_folders_fresh(api, token, parent_uuid, cache).await?;
     let found = out.iter().find(|f| f.plain_name.eq_ignore_ascii_case(name)).cloned();
-    cache.put(parent_uuid, out);
+    cache.put(parent_uuid, out, ticket);
     Ok(found)
+}
+
+/// Whether a folder has any child (subfolder or file) — what an rmdir must
+/// refuse with "not empty". Always a live listing, never a cached one: a stale
+/// cached "empty" would let the rmdir trash content added since. Patched with
+/// this process's recent writes, so a child created a moment ago counts and
+/// one trashed a moment ago doesn't, despite Internxt's listing lag. A virtual
+/// folder always counts as non-empty.
+pub async fn folder_has_children(api: &DriveApi, token: &str, folder_uuid: &str, cache: &FolderCache) -> Result<bool> {
+    if is_virtual(folder_uuid) {
+        return Ok(true);
+    }
+    let (folders, files) = tokio::try_join!(
+        fetch_folders_fresh(api, token, folder_uuid, cache),
+        list_files_fresh(api, token, folder_uuid, cache),
+    )?;
+    Ok(!folders.is_empty() || !files.is_empty())
 }
 
 /// All EXISTS subfiles of a folder, following pagination. Always empty for a
@@ -396,8 +411,9 @@ pub async fn list_files_cached(
         cache.apply_files(folder_uuid, &mut hit);
         return Ok(hit);
     }
+    let ticket = cache.ticket();
     let out = list_files_fresh(api, token, folder_uuid, cache).await?;
-    cache.put_files(folder_uuid, out.clone());
+    cache.put_files(folder_uuid, out.clone(), ticket);
     Ok(out)
 }
 
@@ -421,14 +437,16 @@ pub async fn find_file(
         if let Some(f) = cached.iter().find(|f| f.display_name() == name) {
             return Ok(Some(f.clone()));
         }
+        let ticket = cache.ticket();
         let fresh = list_files_fresh(api, token, parent_uuid, cache).await?;
         let found = fresh.iter().find(|f| f.display_name() == name).cloned();
-        cache.put_files(parent_uuid, fresh);
+        cache.put_files(parent_uuid, fresh, ticket);
         return Ok(found);
     }
+    let ticket = cache.ticket();
     let out = list_files_fresh(api, token, parent_uuid, cache).await?;
     let found = out.iter().find(|f| f.display_name() == name).cloned();
-    cache.put_files(parent_uuid, out);
+    cache.put_files(parent_uuid, out, ticket);
     Ok(found)
 }
 
@@ -450,14 +468,16 @@ pub async fn find_file_ci(
         if let Some(f) = cached.iter().find(|f| f.display_name().eq_ignore_ascii_case(name)) {
             return Ok(Some(f.clone()));
         }
+        let ticket = cache.ticket();
         let fresh = list_files_fresh(api, token, parent_uuid, cache).await?;
         let found = fresh.iter().find(|f| f.display_name().eq_ignore_ascii_case(name)).cloned();
-        cache.put_files(parent_uuid, fresh);
+        cache.put_files(parent_uuid, fresh, ticket);
         return Ok(found);
     }
+    let ticket = cache.ticket();
     let out = list_files_fresh(api, token, parent_uuid, cache).await?;
     let found = out.iter().find(|f| f.display_name().eq_ignore_ascii_case(name)).cloned();
-    cache.put_files(parent_uuid, out);
+    cache.put_files(parent_uuid, out, ticket);
     Ok(found)
 }
 

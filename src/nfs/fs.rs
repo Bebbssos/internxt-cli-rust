@@ -38,6 +38,7 @@ use internxt_core::api::DriveApi;
 use internxt_core::models::Credentials;
 use crate::serve::cache::FolderCache;
 use crate::serve::creds::SharedCreds;
+use crate::serve::read_stream::{ended_early, StreamFailure, DEAD_STREAM_RESTARTS};
 use crate::serve::recent_window::RecentWindow;
 use crate::serve::tree::{self, FileItem, FolderItem};
 
@@ -51,6 +52,14 @@ const FLUSH_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 /// A clean (already-flushed) write buffer is dropped after this much quiet,
 /// releasing its temp file; later reads fall back to the streaming reader.
 const EVICT_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+/// A cached read stream unused for this long is dropped (NFS has no close, so
+/// otherwise every file ever read keeps its recent-window buffer, pipe and
+/// open download connection forever). A later read just restarts a ranged
+/// stream at the requested offset.
+const READER_IDLE: std::time::Duration = EVICT_IDLE;
+/// Cap on cached read streams; past it, the least recently used idle ones go
+/// first, so a scan over many files can't pile them up within one idle window.
+const MAX_READERS: usize = 32;
 
 /// Delay before the *first* retry after a flush failure. Doubles per
 /// additional consecutive failure (see [`retry_backoff`]), so a persistently
@@ -197,6 +206,9 @@ struct ReadStream {
     reader: DuplexStream,
     pos: u64,
     task: tokio::task::JoinHandle<()>,
+    /// Set by the producer if its download failed (the pipe then closes
+    /// short of the file's end).
+    failed: StreamFailure,
 }
 impl Drop for ReadStream {
     fn drop(&mut self) {
@@ -217,9 +229,43 @@ struct ReadState {
     size: u64,
     stream: tokio::sync::Mutex<Option<ReadStream>>,
     recent: tokio::sync::Mutex<RecentWindow>,
+    /// Last time a read used this stream; drives eviction in `sweep`.
+    last_used: Mutex<Instant>,
+}
+
+/// Which cached readers to drop at `now`: every one idle for at least
+/// [`READER_IDLE`], then — if more than `max` would remain — the least
+/// recently used of the rest. A reader with a read in flight (someone else
+/// holds its `Arc`) is never chosen.
+fn readers_to_evict(readers: &HashMap<fileid3, Arc<ReadState>>, now: Instant, max: usize) -> Vec<fileid3> {
+    let mut keep: Vec<(Instant, fileid3)> = Vec::new();
+    let mut evict = Vec::new();
+    let mut busy = 0;
+    for (id, rs) in readers {
+        if Arc::strong_count(rs) > 1 {
+            busy += 1;
+            continue;
+        }
+        let used = *rs.last_used.lock().unwrap();
+        if now.duration_since(used) >= READER_IDLE {
+            evict.push(*id);
+        } else {
+            keep.push((used, *id));
+        }
+    }
+    let excess = (keep.len() + busy).saturating_sub(max);
+    if excess > 0 {
+        keep.sort();
+        evict.extend(keep.iter().take(excess).map(|(_, id)| *id));
+    }
+    evict
 }
 
 impl ReadState {
+    fn touch(&self) {
+        *self.last_used.lock().unwrap() = Instant::now();
+    }
+
     fn start_stream(&self, start: u64) -> ReadStream {
         let (mut writer, reader) = tokio::io::duplex(256 * 1024);
         let net = crate::net_client::network_api(&self.net_user, &self.net_pass);
@@ -227,6 +273,8 @@ impl ReadState {
         let bucket = self.bucket.clone();
         let file_id = self.file_id.clone();
         let size = self.size;
+        let failed = StreamFailure::default();
+        let failed_tx = failed.clone();
         let task = tokio::spawn(async move {
             let range = if start == 0 {
                 None
@@ -239,13 +287,25 @@ impl ReadState {
             .await
             {
                 crate::serve::log::warn(&format!("[nfs] read stream error: {e:#}"));
+                let _ = failed_tx.set(format!("{e:#}"));
             }
             let _ = writer.shutdown().await;
         });
-        ReadStream { reader, pos: start, task }
+        ReadStream { reader, pos: start, task, failed }
     }
 
     async fn read_at(&self, offset: u64, len: usize) -> anyhow::Result<Vec<u8>> {
+        self.read_at_with(offset, len, |start| self.start_stream(start)).await
+    }
+
+    /// [`Self::read_at`] with the stream starter injected, so tests can feed
+    /// it streams that die mid-file without touching the network.
+    async fn read_at_with(
+        &self,
+        offset: u64,
+        len: usize,
+        start_stream: impl Fn(u64) -> ReadStream,
+    ) -> anyhow::Result<Vec<u8>> {
         if self.file_id.is_empty() || offset >= self.size {
             return Ok(Vec::new());
         }
@@ -257,47 +317,71 @@ impl ReadState {
         }
 
         let mut guard = self.stream.lock().await;
-        let restart = match &*guard {
-            Some(s) => offset < s.pos || offset - s.pos > MAX_FORWARD_SKIP,
-            None => true,
-        };
-        if restart {
-            *guard = Some(self.start_stream(offset));
-        }
-        let stream = guard.as_mut().unwrap();
-
-        // Forward gap: discard bytes already downloaded to reach `offset`,
-        // but still remember them — a re-read of this exact gap a moment
-        // later (common while parsing a container index) then hits the fast
-        // path above instead of forcing yet another restart.
-        if offset > stream.pos {
-            let mut to_skip = offset - stream.pos;
-            let mut scratch = [0u8; 64 * 1024];
-            while to_skip > 0 {
-                let want = (to_skip as usize).min(scratch.len());
-                let n = stream.reader.read(&mut scratch[..want]).await?;
-                if n == 0 {
-                    break;
-                }
-                self.recent.lock().await.push(&scratch[..n], stream.pos);
-                to_skip -= n as u64;
-                stream.pos += n as u64;
-            }
-        }
-
         let cap = (self.size - offset).min(len as u64) as usize;
         let mut buf = vec![0u8; cap];
         let mut filled = 0;
-        while filled < cap {
-            let n = stream.reader.read(&mut buf[filled..]).await?;
-            if n == 0 {
+        let mut restarts = 0;
+        loop {
+            // Next byte wanted: `offset`, or past what an earlier (dead)
+            // stream already delivered for this read.
+            let at = offset + filled as u64;
+            let restart = match &*guard {
+                Some(s) => at < s.pos || at - s.pos > MAX_FORWARD_SKIP,
+                None => true,
+            };
+            if restart {
+                *guard = Some(start_stream(at));
+            }
+            let stream = guard.as_mut().unwrap();
+
+            // Forward gap: discard bytes already downloaded to reach `at`,
+            // but still remember them — a re-read of this exact gap a moment
+            // later (common while parsing a container index) then hits the
+            // fast path above instead of forcing yet another restart.
+            if at > stream.pos {
+                let mut to_skip = at - stream.pos;
+                let mut scratch = [0u8; 64 * 1024];
+                while to_skip > 0 {
+                    let want = (to_skip as usize).min(scratch.len());
+                    let n = stream.reader.read(&mut scratch[..want]).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    self.recent.lock().await.push(&scratch[..n], stream.pos);
+                    to_skip -= n as u64;
+                    stream.pos += n as u64;
+                }
+            }
+
+            if stream.pos == at {
+                while filled < cap {
+                    let n = stream.reader.read(&mut buf[filled..]).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                    stream.pos += n as u64;
+                }
+            }
+            if filled == cap {
                 break;
             }
-            filled += n;
+
+            // The pipe closed short of `size`: the download died mid-file.
+            // Never pass that off as EOF (a short/empty read below `size`
+            // reads as a truncated file, and a dead stream left cached here
+            // would answer 0 bytes at this offset forever) — drop it, restart
+            // once from where it stopped, then fail the read.
+            let why = ended_early(stream.pos, self.size, &stream.failed);
+            *guard = None;
+            if restarts == DEAD_STREAM_RESTARTS {
+                anyhow::bail!(why);
+            }
+            restarts += 1;
+            crate::serve::log::warn(&format!("[nfs] {why}; restarting"));
         }
-        buf.truncate(filled);
         self.recent.lock().await.push(&buf, offset);
-        stream.pos += filled as u64;
+        self.touch();
         Ok(buf)
     }
 }
@@ -760,6 +844,7 @@ impl Inner {
     /// Cached streaming reader for a file id (built from `node` on first use).
     fn reader_for(&self, id: fileid3, node: &NodeData) -> Arc<ReadState> {
         if let Some(rs) = self.readers.lock().unwrap().get(&id) {
+            rs.touch();
             return rs.clone();
         }
         let creds = self.creds();
@@ -777,13 +862,26 @@ impl Inner {
             size: node.size,
             stream: tokio::sync::Mutex::new(None),
             recent: tokio::sync::Mutex::new(RecentWindow::new(self.recent_window)),
+            last_used: Mutex::new(Instant::now()),
         });
-        self.readers
-            .lock()
-            .unwrap()
-            .entry(id)
-            .or_insert(rs)
-            .clone()
+        let rs = self.readers.lock().unwrap().entry(id).or_insert(rs).clone();
+        // Hold `rs` while trimming so the one just handed out counts as busy.
+        self.evict_readers(MAX_READERS);
+        rs
+    }
+
+    /// Drop idle cached readers (and the oldest ones past `max`). Dropping
+    /// the last `Arc` aborts the reader's download task, releasing its
+    /// connection; the values are dropped outside the map lock.
+    fn evict_readers(&self, max: usize) {
+        let dropped: Vec<Arc<ReadState>> = {
+            let mut readers = self.readers.lock().unwrap();
+            readers_to_evict(&readers, Instant::now(), max)
+                .into_iter()
+                .filter_map(|id| readers.remove(&id))
+                .collect()
+        };
+        drop(dropped);
     }
 
     /// Get (or lazily create) the write buffer for a file id.
@@ -1039,8 +1137,10 @@ impl Inner {
         }
     }
 
-    /// One sweep: flush idle-dirty buffers, evict long-quiet clean ones.
+    /// One sweep: flush idle-dirty buffers, evict long-quiet clean ones and
+    /// idle read streams.
     pub async fn sweep(&self) {
+        self.evict_readers(MAX_READERS);
         let snapshot: Vec<(fileid3, Arc<WriteBuffer>)> = self
             .writers
             .lock()
@@ -1434,6 +1534,17 @@ impl NFSFileSystem for DriveNfs {
             .await
             .map_err(to_nfs)?
         {
+            // REMOVE and RMDIR both land here; either way only an empty folder
+            // goes (trashing a folder takes its whole subtree). Non-empty: a
+            // child on Drive, or a file created here that isn't flushed yet.
+            let folder_id = self.inner.inodes.lock().unwrap().by_parent_name.get(&(dirid, name.clone())).copied();
+            if folder_id.is_some_and(|id| !self.inner.pending_children(id).is_empty())
+                || tree::folder_has_children(&api, &creds.token, &f.uuid, &self.inner.cache)
+                    .await
+                    .map_err(to_nfs)?
+            {
+                return Err(nfsstat3::NFS3ERR_NOTEMPTY);
+            }
             if self.inner.delete_permanently {
                 api.delete_folder(&creds.token, &f.uuid).await.map_err(to_nfs)?;
             } else {
@@ -1508,8 +1619,10 @@ impl NFSFileSystem for DriveNfs {
         let dst_existing = if src_name == dst_name && from_dirid == to_dirid {
             None
         } else {
-            // Settle the target before resolving it (see `remove`).
-            self.quiesce_child(to_dirid, &dst_name).await;
+            // Settle the target before resolving it (see `remove`), but keep
+            // its unsaved writes until it is actually replaced below: the
+            // rename may still fail (EXIST/NOENT) first.
+            self.settle_child(to_dirid, &dst_name).await;
             if tree::find_folder(&api, &creds.token, &dst_dir.uuid, &dst_name, &self.inner.cache)
                 .await
                 .map_err(to_nfs)?
@@ -1523,7 +1636,17 @@ impl NFSFileSystem for DriveNfs {
         };
         if let Some((id, _)) = self.inner.pending_child(from_dirid, &src_name) {
             // Same file id under the new name (the client keeps its handle).
-            self.quiesce_child(to_dirid, &dst_name).await;
+            // The target is replaced: drop its unsaved writes now, and look
+            // it up again in case a flush created/recreated it meanwhile.
+            let dst_existing = if src_name == dst_name && from_dirid == to_dirid {
+                None
+            } else if self.quiesce_child(to_dirid, &dst_name).await {
+                tree::find_file(&api, &creds.token, &dst_dir.uuid, &dst_name, &self.inner.cache)
+                    .await
+                    .map_err(to_nfs)?
+            } else {
+                dst_existing
+            };
             self.inner.move_node(from_dirid, &src_name, to_dirid, &dst_dir.uuid, &dst_name);
             // Its write buffer (if any) stays: uploads take the name and folder
             // from the node, so the next flush already uses the new ones.
@@ -1568,6 +1691,24 @@ impl NFSFileSystem for DriveNfs {
         let is_folder = src_item.is_folder();
         let cur_name = src_item.name();
 
+        if is_folder && dst_existing.as_ref().is_some_and(|d| d.uuid != uuid) {
+            return Err(nfsstat3::NFS3ERR_EXIST);
+        }
+        // The rename goes ahead: only now drop the target's unsaved writes (it
+        // is being replaced, or — not on Drive yet — overwritten by
+        // `move_node` below). A flush that ran since it was resolved may have
+        // created or recreated it, so look again (the flush recorded it in
+        // the cache, so this is cheap).
+        let dst_existing = if src_name == dst_name && from_dirid == to_dirid {
+            None
+        } else if self.quiesce_child(to_dirid, &dst_name).await {
+            tree::find_file(&api, &creds.token, &dst_dir.uuid, &dst_name, &self.inner.cache)
+                .await
+                .map_err(to_nfs)?
+        } else {
+            dst_existing
+        };
+
         // Replace an existing target file: trash it first, put it back if
         // the rename then fails.
         let replaced = match dst_existing {
@@ -1575,7 +1716,6 @@ impl NFSFileSystem for DriveNfs {
                 if is_folder {
                     return Err(nfsstat3::NFS3ERR_EXIST);
                 }
-                self.quiesce_child(to_dirid, &dst_name).await;
                 api.trash_items(&creds.token, json!([{ "uuid": d.uuid, "type": "file" }]))
                     .await
                     .map_err(to_nfs)?;
@@ -1711,10 +1851,29 @@ impl NFSFileSystem for DriveNfs {
 }
 
 impl DriveNfs {
+    /// Before resolving the file `name` in `dir` on Drive: let a flush already
+    /// uploading it finish (it may create the entry or change its uuid), but
+    /// keep its unsaved writes — unlike [`Self::quiesce_child`], for callers
+    /// that may still bail out without touching the file.
+    async fn settle_child(&self, dir: fileid3, name: &str) {
+        let id = self
+            .inner
+            .inodes
+            .lock()
+            .unwrap()
+            .by_parent_name
+            .get(&(dir, name.to_string()))
+            .copied();
+        if let Some(wb) = id.and_then(|id| self.inner.writer(id)) {
+            drop(wb.flush_lock.lock().await);
+        }
+    }
+
     /// Before the file `name` in `dir` is deleted or replaced: let a flush
     /// already uploading it finish, and make sure no later one writes it back
-    /// (unsaved writes to a file being deleted are moot).
-    async fn quiesce_child(&self, dir: fileid3, name: &str) {
+    /// (unsaved writes to a file being deleted are moot). Returns whether it
+    /// had a write buffer, i.e. whether a flush may have changed it on Drive.
+    async fn quiesce_child(&self, dir: fileid3, name: &str) -> bool {
         let id = self
             .inner
             .inodes
@@ -1726,7 +1885,9 @@ impl DriveNfs {
         if let Some(wb) = id.and_then(|id| self.inner.writer(id)) {
             let _g = wb.flush_lock.lock().await;
             wb.dirty.store(false, Ordering::SeqCst);
+            return true;
         }
+        false
     }
 
     /// Drop a stale interned child (and its reader/writer) after a mutation.
@@ -1914,5 +2075,137 @@ mod tests {
         wb.record_flush_success();
         assert_eq!(wb.fail_count.load(Ordering::SeqCst), 0);
         assert_eq!(retry_backoff(wb.fail_count.load(Ordering::SeqCst)), std::time::Duration::ZERO);
+    }
+
+    /// A cached reader last used at `used` (no stream started, no network).
+    fn test_reader(used: Instant) -> Arc<ReadState> {
+        Arc::new(ReadState {
+            file_id: String::new(),
+            bucket: String::new(),
+            mnemonic: String::new(),
+            net_user: String::new(),
+            net_pass: String::new(),
+            size: 0,
+            stream: tokio::sync::Mutex::new(None),
+            recent: tokio::sync::Mutex::new(RecentWindow::new(0)),
+            last_used: Mutex::new(used),
+        })
+    }
+
+    /// NFS has no close: idle readers must be dropped by the sweep, the map
+    /// stays bounded (oldest first), and a reader mid-read never goes.
+    #[test]
+    fn idle_and_excess_readers_are_evicted() {
+        let now = Instant::now();
+        let stale = now - READER_IDLE - std::time::Duration::from_secs(1);
+        let mut readers = HashMap::new();
+        readers.insert(1, test_reader(stale));
+        readers.insert(2, test_reader(now));
+        let busy = test_reader(stale);
+        let _in_flight = busy.clone();
+        readers.insert(3, busy);
+
+        let mut evict = readers_to_evict(&readers, now, MAX_READERS);
+        evict.sort();
+        assert_eq!(evict, vec![1], "only the idle, unused one goes");
+
+        // Over the cap: the least recently used of the recent ones go too,
+        // busy ones still count but are kept.
+        let mut readers = HashMap::new();
+        for i in 0..5u64 {
+            readers.insert(i, test_reader(now - std::time::Duration::from_secs(10 - i)));
+        }
+        let busy = test_reader(now - std::time::Duration::from_secs(20));
+        let _in_flight = busy.clone();
+        readers.insert(99, busy);
+        let mut evict = readers_to_evict(&readers, now, 3);
+        evict.sort();
+        assert_eq!(evict, vec![0, 1, 2], "6 readers, cap 3, one busy ⇒ the 3 oldest idle go");
+    }
+
+    /// A reader for a `size`-byte file with no recent-window (every read goes
+    /// through the stream), driven by `read_at_with` and fake downloads.
+    fn stream_reader(size: u64) -> ReadState {
+        ReadState {
+            file_id: "file".into(),
+            bucket: String::new(),
+            mnemonic: String::new(),
+            net_user: String::new(),
+            net_pass: String::new(),
+            size,
+            stream: tokio::sync::Mutex::new(None),
+            recent: tokio::sync::Mutex::new(RecentWindow::new(0)),
+            last_used: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn fake_start(dl: &crate::serve::read_stream::FakeDownloads) -> impl Fn(u64) -> ReadStream + '_ {
+        |start| {
+            let (reader, task, failed) = dl.start(start);
+            ReadStream { reader, pos: start, task, failed }
+        }
+    }
+
+    /// A download that dies mid-file is restarted once from where it
+    /// stopped, and the read still returns the right bytes.
+    #[tokio::test]
+    async fn dead_stream_restarts_from_where_it_stopped() {
+        let dl = crate::serve::read_stream::FakeDownloads::new(600_000, &[100_000]);
+        let rs = stream_reader(600_000);
+        let got = rs.read_at_with(0, 600_000, fake_start(&dl)).await.unwrap();
+        assert_eq!(got, *dl.data);
+        assert_eq!(*dl.starts.lock().unwrap(), vec![0, 100_000]);
+    }
+
+    /// A download that keeps dying is an I/O error, never a short/empty read
+    /// (EOF) below the file's size — and the dead stream is not left cached
+    /// to answer 0 bytes at that offset forever.
+    #[tokio::test]
+    async fn dead_stream_is_an_error_not_eof() {
+        let dl = crate::serve::read_stream::FakeDownloads::new(600_000, &[100_000; 16]);
+        let rs = stream_reader(600_000);
+        // Bytes before the cut still read fine.
+        let head = rs.read_at_with(0, 50_000, fake_start(&dl)).await.unwrap();
+        assert_eq!(head, dl.data[..50_000]);
+        // A read spanning the cut: restart once, then fail.
+        let err = rs.read_at_with(50_000, 100_000, fake_start(&dl)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("simulated network drop"), "{err:#}");
+        // A retry right at the failure point fails again (no stuck 0-byte Ok).
+        for _ in 0..2 {
+            assert!(rs.read_at_with(100_000, 4096, fake_start(&dl)).await.is_err());
+        }
+        // Forward-skip over the cut fails too.
+        assert!(rs.read_at_with(150_000, 4096, fake_start(&dl)).await.is_err());
+        assert!(rs.stream.lock().await.is_none(), "no dead stream left cached");
+    }
+
+    /// A healthy stream still reads to a short final read and then EOF,
+    /// including ranged restarts for a backward seek and a range ending
+    /// exactly at EOF; a zero-byte file never starts a stream.
+    #[tokio::test]
+    async fn full_stream_still_reads_to_eof() {
+        const LEN: usize = 300_000;
+        let dl = crate::serve::read_stream::FakeDownloads::new(LEN, &[]);
+        let rs = stream_reader(LEN as u64);
+        let mut all = Vec::new();
+        loop {
+            let chunk = rs.read_at_with(all.len() as u64, 128 * 1024, fake_start(&dl)).await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            all.extend_from_slice(&chunk);
+        }
+        assert_eq!(all, *dl.data);
+        assert_eq!(*dl.starts.lock().unwrap(), vec![0], "one stream, read through to EOF");
+
+        let tail = rs.read_at_with(LEN as u64 - 1000, 1000, fake_start(&dl)).await.unwrap();
+        assert_eq!(tail, dl.data[LEN - 1000..]);
+        let head = rs.read_at_with(0, 1000, fake_start(&dl)).await.unwrap();
+        assert_eq!(head, dl.data[..1000]);
+        let past = rs.read_at_with(LEN as u64 - 10, 4096, fake_start(&dl)).await.unwrap();
+        assert_eq!(past, dl.data[LEN - 10..]);
+
+        let empty = stream_reader(0);
+        assert!(empty.read_at_with(0, 4096, |_| unreachable!()).await.unwrap().is_empty());
     }
 }

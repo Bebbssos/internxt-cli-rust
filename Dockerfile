@@ -85,7 +85,7 @@ RUN if [ "$VERSION" != "dev" ]; then \
 # fuse needs libfuse (no cross story worth the pain in a headless container,
 # and a container-local FUSE mount can't be seen from the host anyway); sso
 # needs a real browser to open (headless + legacy/env-var login covers
-# Kyber-hybrid workspaces that SSO can't anyway, see CLAUDE.md); dotenv and
+# everything); dotenv and
 # self-update are pointless when the image itself is the update/config unit
 # (docker pull / -e / --env-file replace both). webdav(-tls) + smb + nfs +
 # sftp + vpn are all pure-Rust and cross-compile cleanly. Adjust to taste.

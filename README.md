@@ -159,7 +159,7 @@ Every command accepts:
 IDs are Drive UUIDs. Most commands that take an id also accept a `--path`
 (or `--dest-path` / `--remote-path`) alternative — give one or the other, not
 both. Where a destination/parent folder id is optional, leaving it empty
-targets your root folder (or workspace root, if a workspace is active).
+targets your root folder.
 
 ## Path syntax
 
@@ -241,7 +241,7 @@ both always work. Parent rows (in **bold**) just print help for their group.
 | [`usage`](#usage) | Plan, used space, upload limit. | `account`, `account-info` | New — no official equivalent. |
 | [`list`](#list) | List a folder's contents. | — | |
 | [`recents`](#recents) | Most recently modified files, account-wide, with the folder each lives in. | `recent` | New — no official equivalent (drive-web has a "Recents" view). |
-| [`tree`](#tree) | Print a folder's whole subtree, indented. | — | New — no official equivalent. One request for the whole subtree. |
+| [`tree`](#tree) | Print a folder's whole subtree, indented. | — | New — no official equivalent. Walks the subtree folder by folder. |
 | [`du`](#du) | A folder's recursive size and file count. | — | New — no official equivalent. Counted server-side, one request. |
 | [`search`](#search) | Fuzzy name search across the whole Drive, with type/size/date filters. | `find` | New — no official equivalent (drive-web's search box). |
 | **[`create`](#create-folder)** | Create a folder | | |
@@ -270,15 +270,6 @@ both always work. Parent rows (in **bold**) just print help for their group.
 | &nbsp;&nbsp;[`delete folder`](#delete-file--delete-folder) | Trash a folder (`--permanent` to hard-delete). | `delete-folder` | New — trash alias + `--permanent`. |
 | &nbsp;&nbsp;[`delete permanently file`](#delete-permanently-file--delete-permanently-folder) | Permanently delete a file. | `delete-permanently-file` | |
 | &nbsp;&nbsp;[`delete permanently folder`](#delete-permanently-file--delete-permanently-folder) | Permanently delete a folder. | `delete-permanently-folder` | |
-| **[`workspaces`](#workspaces-list)** | Manage workspaces | | |
-| &nbsp;&nbsp;[`workspaces list`](#workspaces-list) | List your workspaces. | `workspaces-list` | |
-| &nbsp;&nbsp;[`workspaces use`](#workspaces-use) | Set the active workspace. | `workspaces-use` | |
-| &nbsp;&nbsp;[`workspaces unset`](#workspaces-unset) | Unset the active workspace. | `workspaces-unset` | |
-| &nbsp;&nbsp;[`workspaces info`](#workspaces-info) | Show a workspace's details. | — | New — no official equivalent. |
-| &nbsp;&nbsp;[`workspaces members`](#workspaces-members) | List a workspace's members. | — | New — no official equivalent. |
-| &nbsp;&nbsp;[`workspaces teams`](#workspaces-teams) | List a workspace's teams. | — | New — no official equivalent. |
-| &nbsp;&nbsp;[`workspaces usage`](#workspaces-usage) | Show a workspace's space usage. | — | New — no official equivalent. |
-| &nbsp;&nbsp;[`workspaces invitations`](#workspaces-invitations) | List invitations awaiting your response. | — | New — no official equivalent. |
 | **[`sync`](#sync-up--sync-down)** | One-way sync | | New — no official equivalent. |
 | &nbsp;&nbsp;[`sync up`](#sync-up--sync-down) | Push: local → remote. | `sync-up` | |
 | &nbsp;&nbsp;[`sync down`](#sync-up--sync-down) | Pull: remote → local. | `sync-down` | |
@@ -333,8 +324,9 @@ directly to force a specific flow.
 
 Flags: `--host <HOST>`, `--port <PORT>` (SSO callback server address/port,
 default 127.0.0.1 / a random free port); `-e/--email`, `-p/--password`,
-`-w/--twofactor`, `-t/--twofactortoken` (legacy flow). The set that applies to
-the active flow is used; the others are accepted but ignored. Plus
+`-w/--twofactor`, `-t/--twofactortoken` (legacy flow). Giving any of the
+legacy flags runs the legacy (password) flow even in an `sso` build, and
+`--host`/`--port` are then unused. Plus
 `--add`/`--replace` (see [Multiple accounts](#multiple-accounts)).
 
 ```sh
@@ -372,6 +364,14 @@ Errors if built without the `sso` feature.
 
 Flags: `--host <HOST>`, `--port <PORT>`, `--add`/`--replace` (see
 [Multiple accounts](#multiple-accounts)).
+
+The callback server listens on loopback only, unless `--host` names another
+interface (an IP binds that address, `0.0.0.0` or a hostname binds every
+interface — for cross-device logins). It only accepts `GET /callback` with the
+redirect URI's `Host` and a complete login payload; anything else is rejected
+and the login keeps waiting. It gives up after 300 s (`IXR_LOGIN_TIMEOUT`,
+seconds, `0` = never); Ctrl-C cancels. Under `--json` the login URL is
+printed to stderr as `{"loginUrl": "..."}`.
 
 JSON output: same shape as [`login`](#login).
 
@@ -518,8 +518,7 @@ Alias: `recent`. Not an official CLI command — drive-web has a "Recents" view,
 but the official CLI never exposed it. Lists the account's most recently
 modified files, newest first, across every folder, in a single request
 (`/files/recents`). Trashed and deleted files are filtered out server-side, so
-everything listed still exists. Like the other listing commands it runs through
-the workspace-scoped API client, so an active workspace applies.
+everything listed still exists.
 
 Flags: `-l/--limit <N>` — how many files to list, 1 to 1000, default 50. The
 endpoint's own default is 1000, which is far more than a terminal table is
@@ -581,9 +580,8 @@ JSON output:
 nothing recent — the human-readable view says
 `No recent files — this account has never uploaded anything.` in that case. A
 non-empty list answers it for free; only an empty list costs the extra
-`/users/me/upload-status` request. Inside a workspace the field is `null` and
-the plain `No recent files.` wording is used: that endpoint is personal-account
-only, so an empty workspace listing says nothing about it.
+`/users/me/upload-status` request. If that request fails the field is `null`
+and the plain `No recent files.` wording is used.
 ### `du`
 
 Shows how much a folder holds — total size and file count for the **whole
@@ -592,7 +590,7 @@ nothing is downloaded, so it costs the same on a folder with three files as on
 one with thirty thousand.
 
 Argument: `[FOLDER]` — a Drive path (`/Documents`) or a folder id (uuid);
-defaults to the account (or workspace) root. A uuid-shaped value is taken as an
+defaults to the account root. A uuid-shaped value is taken as an
 id, so write a leading `/` if a folder is literally named like a uuid. The
 `//drive` and `//backups/<device>` [path escapes](#path-syntax) work here too;
 the bare `//` and `//backups` groupings don't — they aren't folders and have no
@@ -636,7 +634,7 @@ guessed. Those are marked `(estimate)` in the human output and reported as
 `sizeExact` / `filesExact` in `--json` — the account root of a large account
 typically comes back estimated. Numbers without the marker are exact.
 [`tree --stats`](#tree) prints the same endpoint's answer next to a
-tree-derived count, which is a way to see how far off an estimate is.
+count from walking the tree, which is a way to see how far off an estimate is.
 
 JSON output:
 
@@ -667,9 +665,11 @@ JSON output:
 
 ### `tree`
 
-Prints a folder's whole subtree as an indented tree. Unlike [`list`](#list),
-which pages through one folder at a time, the entire subtree — nested folders
-and their files, however deep — arrives in a **single request**.
+Prints a folder's whole subtree as an indented tree — nested folders and their
+files, however deep. It walks the subtree folder by folder (two paginated
+listings per folder, several folders at a time), so a large subtree takes a
+while; `--depth` limits the walk. (It used to come from a single
+`/folders/{uuid}/tree` request; the server has retired that endpoint.)
 
 Argument: `[FOLDER]` — a Drive path (`/Documents/Reports`) or a folder id
 (uuid); defaults to the root folder. A uuid-shaped value is taken as an id, so
@@ -678,16 +678,15 @@ and `//backups/<device>` [path escapes](#path-syntax) work here too; the bare
 `//` and `//backups` groupings don't — they aren't folders, so they have no
 subtree of their own.
 
-Flags: `-d/--depth <N>` (print only N levels below the starting folder),
+Flags: `-d/--depth <N>` (walk and print only N levels below the starting folder),
 `--folders-only` (leave files out of the tree; they still count towards the
 totals), `-e/--extended` (append each file's size), `--stats` (see below).
 
-`--depth` is purely a display filter: the whole subtree is fetched either way,
-so it saves output, not requests. A folder whose contents are cut off shows
-what's hidden in brackets.
+`--depth` stops the walk: nothing below the cut is fetched. A folder at the cut
+is listed once more so it can show what it holds in brackets.
 
 ```sh
-ixr tree                                     # the whole account root — but see "Large subtrees"
+ixr tree                                     # the whole account root — one walk of everything
 ixr tree /Documents/Reports
 ixr tree /Documents --depth 2 --folders-only
 ixr tree <folder-uuid> --stats --json
@@ -705,21 +704,19 @@ ixr tree <folder-uuid> --stats --json
 2 folders, 4 files, 5.1 MB
 ```
 
-The totals always cover the whole subtree, whatever `--depth` and
-`--folders-only` leave on screen. They're computed from the tree that was
-already fetched, so they're exact and cost nothing extra. `--stats` adds one
-request to the folder-stats endpoint and prints its file count and total size
-too; that endpoint estimates for large folders (marked `(estimate)`), and when
-the two sources disagree the difference is printed rather than hidden.
-
-**Large subtrees:** the server builds the whole response eagerly and gives up
-on very big ones — an upstream error or a timeout, not a short answer. The
-root folder of a large account is a realistic example. When that happens,
-start from a subfolder, or use `list` to walk a level at a time.
+The totals cover everything that was walked, whatever `--folders-only` leaves
+on screen — the whole subtree unless `--depth` cut it short, in which case only
+the levels shown (and a note says so). They're computed from the walk, so
+they're exact and cost nothing extra. `--stats` adds one request to the
+folder-stats endpoint and prints its file count and total size for the whole
+subtree too; that endpoint estimates for large folders (marked `(estimate)`),
+and when it disagrees with a complete walk the difference is printed rather
+than hidden.
 
 JSON output: `{ "success": true, "root": "<folder>", "tree": { "uuid", "name",
 "type": "folder", "folders": [...], "files": [{ "uuid", "name", "plainName",
-"type", "size" }] }, "totals": { "folders", "files", "size" } }`, plus
+"type", "size" }] }, "totals": { "folders", "files", "size" }, "truncated" }`
+(`truncated`: a `--depth` cut hid something, so the totals are partial), plus
 `"stats"` with `--stats`. `--depth` and `--folders-only` filter the JSON the
 same way they filter the text, and a folder cut off by `--depth` carries
 `"truncated": true` in place of its children.
@@ -730,9 +727,7 @@ Alias: `find`. New — no official CLI equivalent; this is the endpoint behind
 drive-web's search box (`POST /fuzzy/{query}`). Fuzzy-matches `QUERY` against
 item names **across the whole Drive** and returns the hits ranked best-first
 (Postgres full-text rank, with trigram similarity as the tiebreaker). Files and
-folders can both match. Like every other command it runs through the
-workspace-scoped API client, so an active workspace searches that workspace's
-drive rather than the personal one.
+folders can both match.
 
 Argument: `<QUERY>` — what to look for. Flags:
 
@@ -940,8 +935,7 @@ Flags: `-i/--id <FOLDER_ID>`, `-p/--path <PATH>` (alternative to `--id`),
 `-d/--directory <DIR>` (default: current dir — a subfolder named after the
 Drive folder is created inside it), `-o/--overwrite` (merge into an
 already-existing, non-empty destination folder). It enumerates the remote
-folder the way [`sync`](#sync-up--sync-down) does, `IXR_FOLDER_TREE=0`
-included.
+folder the way [`sync`](#sync-up--sync-down) does.
 
 ```sh
 ixr download-folder -i <folder-uuid> -d ./out
@@ -1076,177 +1070,6 @@ JSON output: trashing → `{ "success": true, "file": { "uuid": "..." } }` /
 `{ "success": true, "folder": { "uuid": "..." } }`; with `--permanent` → the
 `delete-permanently-*` message shape above.
 
-> **Note:** the official CLI removed workspace support in v1.6.9. ixr keeps it
-> as its own feature, but Internxt is deprecating the workspace listing
-> endpoints it relies on (they have no cursor-paginated replacement), so it may
-> stop working without notice.
-
-### `workspaces list`
-
-Also invocable via the flat alias `workspaces-list`. Lists the
-workspaces you belong to.
-
-Flags: `-e/--extended` (owner, address, created-at in the human-readable view).
-
-JSON output: `{ "success": true, "list": { "workspaces": [...] } }` (always the
-full objects, regardless of `--extended`).
-
-### `workspaces use`
-
-Also invocable via the flat alias `workspaces-use`. Sets the active
-workspace for subsequent commands —
-switches where drive calls and transfers route (its own bucket, network
-credentials and mnemonic).
-
-Flags: `-i/--id <WORKSPACE>` (the workspace id, its name, or the number of its
-row in `workspaces list`), `-p/--personal` (switch back to your personal drive
-space; conflicts with `--id`).
-
-```sh
-ixr workspaces-use -i <workspace-id>
-ixr workspaces-use -i "Acme Design"    # by name
-ixr workspaces-use -i 2                # by row number in `workspaces list`
-ixr workspaces-use --personal
-```
-
-JSON output: `{ "success": true, "workspace": { "id", "name", "bucket", "rootFolderId" } }`.
-
-### `workspaces unset`
-
-Also invocable via the flat alias `workspaces-unset`. Unsets the active
-workspace (equivalent to
-`workspaces-use --personal`). No flags.
-
-JSON output: `{ "success": true, "message": "Personal drive space selected successfully." }`.
-
-### `workspaces info`
-
-New — no official equivalent (the official CLI stops at `list`/`use`/`unset`;
-these views exist only in the web app). Shows one workspace's record, followed
-by any workspace you own that still has to be set up.
-
-Takes an optional positional `WORKSPACE` — its id, its name, or the number of
-its row in `workspaces list`. Omit it to use the active workspace (whatever
-`workspaces use` selected, or `IXR_WORKSPACE_ID` for a single invocation). With
-no argument and no active workspace, the command errors instead of guessing.
-No other flags.
-
-```sh
-ixr workspaces info                 # the active workspace
-ixr workspaces info "Acme Design"   # by name
-ixr workspaces info 2               # by row number in `workspaces list`
-```
-
-```
-Name:             Acme Design
-Workspace ID:     11111111-2222-3333-4444-555555555555
-Description:      Design team space
-Owner ID:         66666666-7777-8888-9999-000000000000
-Setup completed:  yes
-Created at:       3 March, 2026 at 10:15
-```
-
-JSON output: `{ "success": true, "workspaceId": "...", "workspace": {...},
-"pendingSetup": [...] }` — `workspace` and `pendingSetup` are the API responses
-passed straight through.
-
-### `workspaces members`
-
-New — no official equivalent. Lists who belongs to a workspace, split into
-active and deactivated members, with each member's role and space usage. Takes
-the same optional `WORKSPACE` argument as
-[`workspaces info`](#workspaces-info). No other flags.
-
-```sh
-ixr workspaces members
-ixr workspaces members "Acme Design"
-```
-
-```
-Active members:
-Name          Email                 Role     Used space  Space limit  Member ID
-------------  --------------------  -------  ----------  -----------  ------------------------------------
-Ada Chen      ada@example.com       owner    12.4 GB     1 TB         aaaaaaaa-1111-2222-3333-444444444444
-Rob Iyer      rob@example.com       member   3.1 GB      200 GB       bbbbbbbb-1111-2222-3333-444444444444
-```
-
-JSON output: `{ "success": true, "workspaceId": "...", "members": {...} }`.
-
-### `workspaces teams`
-
-New — no official equivalent. Lists the teams defined inside a workspace and
-how many members each has. Takes the same optional `WORKSPACE` argument as
-[`workspaces info`](#workspaces-info). No other flags.
-
-```sh
-ixr workspaces teams
-```
-
-```
-Name       Team ID                               Members  Manager ID                            Created at
----------  ------------------------------------  -------  ------------------------------------  ---------------------
-Designers  cccccccc-1111-2222-3333-444444444444  4        aaaaaaaa-1111-2222-3333-444444444444  3 March, 2026 at 10:20
-```
-
-JSON output: `{ "success": true, "workspaceId": "...", "teams": [...] }`.
-
-### `workspaces usage`
-
-New — no official equivalent. Shows the workspace's total space, how much of it
-is handed out to members, and how much is actually in use — followed by your own
-share of it. There is no per-member lookup: the API reports usage for whoever is
-asking, and everyone else's quotas show up in
-[`workspaces members`](#workspaces-members). Takes the same optional
-`WORKSPACE` argument as [`workspaces info`](#workspaces-info). No other flags.
-
-```sh
-ixr workspaces usage
-```
-
-```
-Total space:  1 TB
-Assigned:     600 GB (60.0%)
-Used:         84 GB (14.0%)
-
-Your usage in this workspace:
-Drive:        12.1 GB
-Backups:      300 MB
-Space limit:  200 GB
-```
-
-JSON output: `{ "success": true, "workspaceId": "...", "usage": {...},
-"memberUsage": {...} }` — `memberUsage` is `null` when the API doesn't report
-one for you.
-
-### `workspaces invitations`
-
-New — no official equivalent. Lists workspace invitations waiting for you to
-accept or decline. Account-scoped, so it takes no workspace argument. Accepting
-or declining isn't supported yet — do that from the web app.
-
-Flags: `-l/--limit <N>` (default 25; the server rejects anything above 25),
-`-o/--offset <N>` (default 0, for paging).
-
-```sh
-ixr workspaces invitations
-ixr workspaces invitations --limit 10 --offset 10
-```
-
-```
-Workspace    Workspace ID                          Space limit  Invited at              Invitation ID
------------  ------------------------------------  -----------  ----------------------  ------------------------------------
-Acme Design  11111111-2222-3333-4444-555555555555  200 GB       4 March, 2026 at 09:00  dddddddd-1111-2222-3333-444444444444
-```
-
-JSON output: `{ "success": true, "invitations": [...] }`.
-
-> The five views above read endpoints the official CLI never touches, and the
-> account they were developed against belongs to no workspace — so only their
-> error and empty-collection paths were exercised against the live API. The
-> human-readable tables follow the field names in Internxt's own SDK types; if a
-> response ever turns out not to match, the command prints it verbatim rather
-> than dropping it, and `--json` always passes the raw response through.
-
 ### `sync up` / `sync down`
 
 New — no official equivalent. A single **one-way**
@@ -1287,17 +1110,11 @@ exits non-zero — check the `actions` list (or the non-JSON status lines) for
 which paths failed and why.
 
 **How the remote side is enumerated.** Before transferring anything, both
-directions build an inventory of the remote folder. When the server can answer
-one, that inventory — every folder *and* every file — comes from a **single
-subtree request** (the same endpoint [`tree`](#tree) uses), no matter how deep
-or wide the folder is. Large subtrees are built server-side and time out there,
-so the size is checked first and anything too big — plus any failure — falls
-back to listing every folder one by one, sequentially: two requests per folder.
-Either way the resulting inventory is identical, including trashed items, which
-both paths leave out. Set `IXR_FOLDER_TREE=0` (also `false`/`no`/`off`) to force
-the folder-by-folder listing everywhere it's used: `sync up`, `sync down`,
-[`download folder`](#download-folder) and
-[`compare folder`](#compare-file--compare-folder).
+directions build an inventory of the remote folder by listing every folder one
+by one, sequentially: two requests per folder (trashed items are left out). The
+same inventory backs [`download folder`](#download-folder) and
+[`compare folder`](#compare-file--compare-folder). (A single-request subtree
+endpoint used to be tried first; the server has retired it.)
 
 JSON output:
 
@@ -1326,7 +1143,7 @@ no need to read either side. If sizes match, both sides are streamed
 at the first difference and reporting its byte offset.
 
 `compare folder` recursively enumerates both trees (the remote side exactly as
-[`sync`](#sync-up--sync-down) does, `IXR_FOLDER_TREE=0` included) and
+[`sync`](#sync-up--sync-down) does) and
 diffs file-by-file — missing files/folders on either side count as
 differences too. By default it **stops at the first difference found**
 (file or folder, either side); pass `--list` to keep going and report every
@@ -1728,7 +1545,9 @@ Protocol-specific flags are prefixed:
   (default `12049` — port 2049 needs root/admin).
 - **SFTP** (`--sftp-*`): `--sftp-host` (default `127.0.0.1`), `--sftp-port`
   (default `2022` — port 22 needs root/admin), `--sftp-username` (default
-  `internxt`), `--sftp-password` (omit to accept any password), `--sftp-host-key
+  `internxt`), `--sftp-password` (omit to accept any password — allowed only on
+  a loopback `--sftp-host`, with a startup warning; a LAN bind such as `0.0.0.0`
+  refuses to start without it), `--sftp-host-key
   <PATH>` (persistent host key; omit and one is generated once under
   `~/.ixr/sftp_host_key`).
 
@@ -2112,11 +1931,8 @@ variables of the same name (`DRIVE_NEW_API_URL`, `NETWORK_URL`,
 `PAYMENTS_API_URL`, etc). This includes `VPN_API_URL`, `VPN_PROXY_HOST` and
 `VPN_PROXY_PORT` (needs the `vpn` feature) — see [`vpn proxy`](#vpn-proxy).
 
-Two `IXR_*` switches turn off behaviour that is otherwise automatic:
-`IXR_THUMBNAILS=0` disables thumbnail generation on every upload path (see
-[`thumbnail`](#thumbnail)), and `IXR_FOLDER_TREE=0` forces the
-folder-by-folder listing when a command enumerates a remote subtree (see
-[`sync up` / `sync down`](#sync-up--sync-down)). Both also accept
+`IXR_THUMBNAILS=0` turns off thumbnail generation, otherwise automatic, on
+every upload path (see [`thumbnail`](#thumbnail)); it also accepts
 `false`/`no`/`off`.
 
 Credentials are stored AES-encrypted at `~/.ixr/credentials` — its own
@@ -2203,9 +2019,7 @@ Known differences:
   or for `login-legacy` when built `--no-default-features` (which drops `sso`
   entirely). `login-sso` (forces SSO, errors without the `sso` feature) doesn't
   exist in the official CLI at all — it's here so you can force a specific flow
-  explicitly instead of relying on which feature `login` was built with. The
-  SSO flow can't carry the Kyber private key, so hybrid-Kyber workspaces need
-  `login-legacy`.
+  explicitly instead of relying on which feature `login` was built with.
 - **`--json` output schema differs.** `ixr` emits a simplified `{ "success": true, ... }`
   object per command rather than the official CLI's exact JSON envelope. Field
   names mostly match, but don't assume a byte-identical structure — see each
@@ -2223,6 +2037,12 @@ Known differences:
   `webdav-config` command. The `webdav-config` / `webdav start|stop|status` /
   `add-cert` daemon-management commands aren't ported — the WebDAV server itself
   is, as `serve webdav`.
+- **No workspaces.** Removed, as in the official CLI since v1.6.9: there is no
+  `workspaces` command and every command acts on the account's personal drive.
+  An account that had a workspace selected with an older `ixr` is simply back
+  on its personal drive. `IXR_WORKSPACE_ID` is rejected with an error rather
+  than ignored, so a script that expects to write into a workspace can't
+  silently write to the personal drive instead — unset it.
 - **Not yet ported:** `config`, `logs`, `autocomplete`.
 - **New, with no official equivalent:** `usage`, `login-sso`, `accounts list`,
   `accounts switch`, `recents`, `download-folder`, `delete-file`/`delete-folder` (the
@@ -2232,9 +2052,7 @@ Known differences:
   history is a drive-web feature there), the `backups` command family (backups are a
   desktop-app-only feature there), the `shared` command family (sharing is
   web-app-only there; `ixr` covers the read side plus revoking, not creating
-  a share), the read-only workspace admin views
-  `workspaces info|members|teams|usage|invitations` (the official CLI stops at
-  `workspaces list|use|unset`; these exist only in the web app), `search` and the
+  a share), `search` and the
   `favorites` command family (both are drive-web features), `mount`, the
   `fuse`/`smb`/`nfs`/`sftp`
   `serve` backends (the official CLI only serves WebDAV, and only supports one
